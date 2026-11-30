@@ -593,10 +593,26 @@ static void hvdbt_set_qos(CPUState *cs)
 #endif
 }
 
-static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
+
+static void hvdbt_cpuid(void *opaque, uint32_t leaf,
+                        uint32_t subleaf, uint32_t out[4])
 {
     CPUState *cs = opaque;
-    cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    CPUX86State *env = cpu_env(cs);
+    uint32_t native_level = env->cpuid_level;
+
+    /*
+     * HVDBT exposes basic CPUID leaves through at least 0x15.
+     * Do not let QEMU alias newly exposed leaves to its original
+     * maximum basic leaf.
+     */
+    if (leaf > native_level && leaf <= 0x15) {
+        memset(out, 0, 4 * sizeof(uint32_t));
+    } else {
+        cpu_x86_cpuid(env, leaf, subleaf,
+                      &out[0], &out[1], &out[2], &out[3]);
+    }
+
     if (leaf == 0) {
         if (out[0] < 0x15) {
             out[0] = 0x15;
@@ -604,20 +620,25 @@ static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t 
     } else if (leaf == 1) {
         out[0] = HVDBT_ALDER_VERSION;
     } else if (leaf == 7 && subleaf == 0) {
-        out[3] &= ~(1u << 15); /* Symmetric multi-core: never advertise Hybrid */
-    } else if (leaf == 0x15 && (out[0] == 0 || out[1] == 0)) {
-        /* TSC Hz = crystal * EBX / EAX. QEMU's guest TSC here is 1 GHz. */
+        out[3] &= ~(1u << 15);
+    } else if (leaf == 0x15 &&
+               (out[0] == 0 || out[1] == 0)) {
+        /* Guest TSC frequency: 1 GHz. */
         out[0] = 1;
         out[1] = 1;
         out[2] = 1000000000;
+        out[3] = 0;
     } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
-        static const char brand[48] = "12th Gen Intel(R) Core(TM) i9-12900K";
+        static const char brand[48] =
+            "12th Gen Intel(R) Core(TM) i9-12900K";
         memcpy(out, brand + (leaf - 0x80000002) * 16, 16);
     }
+
     if (leaf == 0x80000007) {
-        out[3] |= (1u << 8); /* Invariant TSC: Apple Silicon cntvct_el0 is constant-rate */
+        out[3] |= (1u << 8);
     }
 }
+
 
 static bool hvdbt_has_interrupt(void *opaque)
 {
