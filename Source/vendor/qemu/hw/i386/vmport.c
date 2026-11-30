@@ -1659,7 +1659,14 @@ static const char *vmport_guestrpc_guestinfo_override(const char *key)
     if (!strcmp(key, "guestinfo.svga.wddm.buildType")) {
         return "release";
     }
-
+    
+    /*
+     CUSTOM
+    */
+    if (!strcmp(key, "guestinfo.svga.wddm.enableFakeGDIHW")) {
+        return "TRUE";
+    }
+    
     /*
      * Host-side WDDM VSync pacing controls queried by vm3dmp.sys on boot via
      * guestinfo.svga.wddm.*:
