@@ -100,7 +100,8 @@
 #define VMSVGA_DEFAULT_VRAM_SIZE 32
 #define VMSVGA_SURFACE_MEMORY_SIZE (512U * 1024U * 1024U)
 #define VMSVGA_MAX_PRIMARY_MEM_SIZE (256U * 1024U * 1024U)
-#define VMSVGA_GBOBJECT_MEM_SIZE_KB (1024U * 1024U)
+#define VMSVGA_SUGGESTED_GBOBJECT_MEM_SIZE_KB (1024U * 1024U)
+#define VMSVGA_GBOBJECT_MEM_SIZE_KB (2048U * 1024U)
 #define VMSVGA_GMR_MAX_IDS 8192U
 #define VMSVGA_GMR_MAX_DESCRIPTOR_LENGTH 0x100000U
 #define VMSVGA_GMR_MAX_PAGES 0x100000U
@@ -555,6 +556,11 @@ struct vmsvga_perf_counters_s {
     uint64_t rt_cb_exec;
     uint64_t rt_bql_bounces;
     uint64_t rt_us;
+    uint64_t subres_calls;
+    uint64_t subres_bytes;
+    uint64_t subres_mob_us;
+    uint64_t subres_dxvk_us;
+    uint64_t subres_cbref_us;
     int64_t report_start_us;
     int64_t report_last_us;
 };
@@ -5780,7 +5786,7 @@ static uint32_t vmsvga_host_vsync_effective_hz(void)
     if (vmsvga_host_vsync_explicit_hz(&hz)) {
         return hz;
     }
-    hz = vmport_runtime_get_host_refresh_hz();
+    hz = vmport_runtime_get_effective_vsync_hz();
     if (hz >= 24 && hz <= 240) {
         return hz;
     }
@@ -5862,9 +5868,8 @@ static void vmsvga_host_vsync_fallback_cb(void *opaque)
 static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
 {
     bool want;
-    uint32_t explicit_hz = 0;
-    bool has_explicit;
     uint32_t display_hz;
+    uint32_t eff_hz;
     bool use_display_link;
 
     if (s == NULL) {
@@ -5873,11 +5878,10 @@ static void vmsvga_host_vsync_update_arm_bql(struct vmsvga_state_s *s)
 
     want = vmsvga_host_vsync_irq_enabled() &&
            (s->irq_mask & SVGA_IRQFLAG_HOST_VSYNC) != 0;
-    has_explicit = vmsvga_host_vsync_explicit_hz(&explicit_hz);
     display_hz = vmport_runtime_get_host_refresh_hz();
+    eff_hz = vmsvga_host_vsync_effective_hz();
     use_display_link = want && qemu_host_vsync_has_source() &&
-                       (!has_explicit ||
-                        (display_hz >= 24 && explicit_hz == display_hz));
+                       display_hz >= 24 && eff_hz == display_hz;
 
     if (use_display_link) {
         uint32_t hz = vmsvga_host_vsync_effective_hz();
@@ -10534,9 +10538,9 @@ static uint32_t vmsvga_value_read(void *opaque, uint32_t address)
                s->index, ret);
         break;
     case SVGA_REG_SUGGESTED_GBOBJECT_MEM_SIZE_KB:
-        /* Legacy form of GBOBJECT_MEM_SIZE_KB.  The 1 GiB value safely fits
-         * the older 32-bit KB-to-byte conversion and must not track VRAM. */
-        ret = VMSVGA_GBOBJECT_MEM_SIZE_KB;
+        /* Legacy form of GBOBJECT_MEM_SIZE_KB.  Keep 1 GiB so older 32-bit
+         * KB-to-byte conversions cannot signed-overflow and never track VRAM. */
+        ret = VMSVGA_SUGGESTED_GBOBJECT_MEM_SIZE_KB;
         VPRINT("SVGA_REG_SUGGESTED_GBOBJECT_MEM_SIZE_KB register %u with the "
                "return of %u\n",
                s->index, ret);
