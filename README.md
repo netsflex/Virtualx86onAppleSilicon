@@ -1,8 +1,8 @@
-# VirtualIntelMacOnAppleSilicon — Windows x86-64 Edition
+# Virtual x86 on Apple Silicon
 
-> **This fork is specifically optimized for running x86-64 Windows (`Windows 10`, `Windows 11`, `Windows Server 2022`, and `WinPE`) on Apple Silicon via pure-software full-system binary translation (HVDBT, zero external FEX dependencies).**
+> **This fork is specifically optimized for running x86-64 Windows and Linux guests on Apple Silicon via pure-software full-system binary translation (HVDBT, zero external FEX dependencies).**
 >
-> Derived from [`nfzerox/VirtualIntelMacOnAppleSilicon`](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon) (MIT License), pairing Apple `Hypervisor.framework` with an in-tree pure-C / ARM64 NEON dynamic binary translator and freestanding EL1 monitor.
+> Derived from [`nfzerox/VirtualIntelMacOnAppleSilicon`](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon) and [`AotianNeo/VirtualIntelMacOnAppleSilicon`](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon) (MIT License), pairing Apple `Hypervisor.framework` with an in-tree pure-C / ARM64 NEON dynamic binary translator and freestanding EL1 monitor.
 
 ---
 
@@ -181,11 +181,12 @@ LC_HVDBT=1 \
 
 ## Upstream Attribution & License
 
-This project is a fork of [**Virtual Intel Mac on Apple silicon**](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon) (`MIT License`, Copyright (c) 2026 [nfzerox](https://github.com/nfzerox)). See [LICENSE](LICENSE) for full license terms.
+This project is a fork of [**Virtual Intel Mac on Apple silicon**](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon) (`MIT License`, Copyright (c) 2026 [nfzerox](https://github.com/nfzerox)). See [LICENSE](LICENSE) for full license terms.
 
 Key upstream and third-party open-source projects powering this stack:
 
 - **[VirtualIntelMacOnAppleSilicon](https://github.com/nfzerox/VirtualIntelMacOnAppleSilicon)** by `nfzerox` — original Virtual Intel Mac application, macOS guest graphics stack, and [Hybrid Hypervisor](Source/HybridHypervisor) (invented by Sam Henri Gold).
+- **[VirtualIntelMacOnAppleSilicon](https://github.com/AotianNeo/VirtualIntelMacOnAppleSilicon)** by `AotianNeo` - ported and specifically optimized for running x86-64 Windows on Apple Silicon via HVDBT.
 - **[QEMU](https://www.qemu.org)** — x86-64 platform/device emulation and [HVDBT handoff layer](Source/vendor/qemu/target/i386/tcg/system/hvdbt.c).
 - **[Zydis](https://github.com/zyantific/zydis)** (`v4.1.0`, MIT License) — vendored x86-64/VEX/EVEX instruction decoder in [`third_party/zydis`](Source/HybridHypervisor/Sources/CEngine/third_party/zydis).
 - **[Box64](https://github.com/ptitSeb/box64)** (MIT License) — ARM64/NEON emitter macros adapted in [`third_party/box64`](Source/HybridHypervisor/Sources/CEngine/third_party/box64).
