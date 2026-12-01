@@ -62,7 +62,8 @@ typedef struct {
     u64 shadow_step_rip;
     bool shadow_stepping; // stepping an x86 instruction in the interrupt shadow, not just its first ARM word
     bool tracked_new; // a fill just started protecting a guest table, so what it read of that table may predate the protection
-    u32 pin[3]; // view index + 1 of the current address space, by CPL 0 or 3, then the CPL 0 one before: a kernel with its own page tables crosses between two at every syscall. Eviction leaves these alone, so none of those crossings needs the lock
+    // Pinned views: kernel, user64, previous kernel, user32.
+    u32 pin[4]; // view index + 1 of the current address space, by CPL 0 or 3, then the CPL 0 one before: a kernel with its own page tables crosses between two at every syscall. Eviction leaves these alone, so none of those crossings needs the lock
     u32 xfl;
     u32 lock_site;
     u64 lock_from;
@@ -1630,9 +1631,16 @@ static View *view_find_locked(u64 cr3_key, u32 cpl) {
     return &views[idx];
 }
 
+static inline u32 view_pin_slot(u32 mode) {
+    if ((mode & 3) != 3)
+        return 0;
+
+    return (mode & 4) ? 3 : 1;
+}
+
 // A pinned view can't go away, so a CPL change in the same address space touches nothing shared: syscalls and iret stay off the lock.
 static View *view_find(u64 cr3_key, u32 cpl) {
-    u32 *pin = &me->pin[(cpl & 3) == 3]; // cpl here has 4 added in compatibility mode
+    u32 *pin = &me->pin[view_pin_slot(cpl)]; // cpl here has 4 added in compatibility mode
     if (*pin) {
         View *p = &views[*pin - 1];
         if (p->cr3 == cr3_key && p->cpl == cpl)
@@ -1738,7 +1746,7 @@ static void view_activate_core(View *v) {
 // through it. Keep selection, pin publication and the hardware TTBR switch in
 // one retirement-critical section. The recursive inner lock remains balanced.
 static void view_switch(u64 key, u32 mode) {
-    u32 *pin = &me->pin[(mode & 3) == 3];
+    u32 *pin = &me->pin[view_pin_slot(mode)];
     if (*pin) {
         View *v = &views[*pin - 1];
         if (v->cr3 == key && v->cpl == mode) {
