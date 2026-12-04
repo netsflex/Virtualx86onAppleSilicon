@@ -6,6 +6,7 @@ executes each instruction test case with deterministic initial state, dumps GPRs
 over port 0xE9 debugcon, exits via port 0xF4, and verifies 0 bit diffs and 0 unexpected fallbacks.
 """
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1476,7 +1477,7 @@ BASELINE_TESTS = [
 ]
 
 
-def build_asm(tests, use_ymm=False):
+def build_asm(tests, use_ymm=False, xsave_bytes=1024):
     lines = [
         "bits 32",
         "section .text",
@@ -1715,7 +1716,7 @@ def build_asm(tests, use_ymm=False):
         "section .bss",
         "align 64",
         "scratch_buf: resb 512",
-        "xsave_buf: resb 1024",
+        f"xsave_buf: resb {xsave_bytes}",
         "saved_rflags: resq 1",
         "saved_gprs: resq 16",
         "saved_vecs: resb 512",
@@ -1726,6 +1727,8 @@ def build_asm(tests, use_ymm=False):
 def run_qemu(elf_path, hvdbt, tally_path=None):
     env = os.environ.copy()
     if hvdbt:
+        if "--x87" in sys.argv:
+            env["VIM_HYBRID_HELPER_CENSUS"] = "1"
         env["LC_HVDBT"] = "1"
         env["LC_HVDBT_FAST_FLAGS"] = "1"
         if tally_path:
@@ -1752,9 +1755,458 @@ def run_qemu(elf_path, hvdbt, tally_path=None):
     return out_lines, res.stderr
 
 
+def x87_case(body, values, *, top=0, tags=None, cw=0x037f, status=0, capture_c1=False):
+    # FXRSTOR supplies canonical FP80 values, including payload bits below
+    # double precision. Compare TOP, abridged tags, status and four FP80 slots.
+    if tags is None:
+        tags = sum(1 << ((top + i) & 7) for i in range(len(values)))
+    lines = [
+        "    fninit",
+        "    fxsave64 [rel scratch_buf]",
+        f"    mov word [rel scratch_buf], {cw:#x}",
+        f"    mov word [rel scratch_buf + 2], {(top << 11) | status:#x}",
+        f"    mov byte [rel scratch_buf + 4], {tags:#x}",
+        "    mov dword [rel scratch_buf + 24], 0x1f80",
+    ]
+    for i, (mantissa, sign_exponent) in enumerate([*values, *([(0, 0)] * (8 - len(values)))]):
+        lines.extend([
+            f"    mov rax, {mantissa:#x}",
+            f"    mov [rel scratch_buf + {32 + 16 * i}], rax",
+            f"    mov word [rel scratch_buf + {40 + 16 * i}], {sign_exponent:#x}",
+        ])
+    lines.extend([
+        "    fxrstor64 [rel scratch_buf]",
+        body,
+        "    fxsave64 [rel scratch_buf]",
+        "    movzx eax, word [rel scratch_buf]",
+        "    movzx ebx, word [rel scratch_buf + 2]",
+        "    and ebx, 0xf8ff",  # C0/C1/C2 are undefined for some register forms.
+        "    movzx ecx, byte [rel scratch_buf + 4]",
+    ])
+    for i in range(4):
+        lines.extend([
+            f"    mov r{8 + 2 * i}, [rel scratch_buf + {32 + i * 16}]",
+            f"    movzx r{9 + 2 * i}d, word [rel scratch_buf + {40 + i * 16}]",
+        ])
+    if capture_c1:
+        lines.append("    movzx r15d, word [rel scratch_buf + 2]")
+    return "\n".join(lines)
+
+
+def x87_interrupt(vector, handler_body, trigger):
+    return f"""
+        lea rax, [rel .interrupt]
+        lea rdx, [rel xsave_buf + {vector * 16}]
+        mov word [rdx], ax
+        mov dword [rdx + 2], 0x8e000008
+        shr rax, 16
+        mov word [rdx + 6], ax
+        shr rax, 16
+        mov qword [rdx + 8], rax
+        mov word [rel xsave_buf], {vector * 16 + 15}
+        lea rax, [rel xsave_buf]
+        mov qword [rel xsave_buf + 2], rax
+        lidt [rel xsave_buf]
+        xor edx, edx
+        {trigger}
+        jmp .resume
+    .interrupt:
+        {handler_body}
+        inc edx
+        iretq
+    .resume:
+    """
+
+
+def x87_fp80_mul_tests():
+    top_bit = 1 << 63
+    one = (top_bit, 0x3fff)
+    trials = [
+        ("ties_up", [(top_bit + 1, 0x3fff), (3 << 62, 0x3fff)], "fmulp st1, st0", False),
+        ("ties_even", [(top_bit + 3, 0xbfff), (3 << 62, 0x3fff)], "fmul st1, st0", False),
+        ("sticky_and_clear_c1", [(top_bit + 1, 0x3fff), one], "fmul st0, st1", False),
+        ("wide_exponents", [(top_bit, 0x4257), (top_bit, 0x4257)], "fmul st0, st1", False),
+        ("shadow", [one, one], "fmul st0, st1", True),
+    ]
+    rng = random.Random(0x87)
+    for i in range(24):
+        values = [(top_bit | rng.getrandbits(63), 0x3fff + rng.randint(-1024, 1024) + rng.randrange(2) * 0x8000)
+                  for _ in range(2)]
+        trials.append((f"normal_{i}", values, "fmulp st1, st0", False))
+
+    tests = []
+    for label, values, op, shadow in trials:
+        a, b = (value[0] for value in values)
+        product = a * b
+        if product.bit_length() == 127:
+            product <<= 1
+        hi, lo = divmod(product, 1 << 64)
+        rounded_up = lo > top_bit or (lo == top_bit and hi & 1)
+        if shadow:
+            op = """
+                mov rax, 0x3ff0000000000000
+                mov [rel scratch_buf + 496], rax
+                fld qword [rel scratch_buf + 496]
+                fld qword [rel scratch_buf + 496]
+                fmulp st1, st0
+            """
+        tests.append((f"x87_fp80_mul_c1_{int(bool(rounded_up))}_{label}",
+                      x87_case(op, [] if shadow else values, status=0x220 if label == "sticky_and_clear_c1" else 0,
+                               capture_c1=True)))
+
+    tests.append(("x87_fp80_mul_c1_0_mixed", x87_case("""
+        mov rax, 0xbffc000000000000
+        mov [rel scratch_buf + 496], rax
+        fld qword [rel scratch_buf + 496]
+        fmulp st1, st0
+    """, [(top_bit + 3, 0x3fff)], capture_c1=True)))
+
+    for label, values, cw in (
+        ("overflow", [(top_bit, 0x7ffe), (top_bit, 0x4000)], 0x037f),
+        ("underflow", [(top_bit, 1), (top_bit, 0x3ffd)], 0x037f),
+        ("infinity_times_zero", [(top_bit, 0x7fff), (0, 0)], 0x037f),
+        ("directed", [(top_bit + 1, 0x3fff), (3 << 62, 0x3fff)], 0x0b7f),
+    ):
+        tests.append((f"x87_fp80_mul_slow_{label}", x87_case("fmulp st1, st0", values, cw=cw)))
+    return tests
+
+
+def x87_pc53_integer_mul_tests():
+    top_bit = 1 << 63
+    rng = random.Random(0x53)
+    cases = []
+    for i in range(16):
+        values = [(top_bit | (rng.getrandbits(52) << 11),
+                   0x3fff + rng.randint(-400, 400) + rng.randrange(2) * 0x8000)
+                  for _ in range(2)]
+        product = values[0][0] * values[1][0]
+        if product.bit_length() == 127:
+            product <<= 1
+        hi, lo = divmod(product, 1 << 75)
+        up = lo > (1 << 74) or (lo == (1 << 74) and hi & 1)
+        cases.append((f"x87_pc53_mul_c1_{int(bool(up))}_{i}",
+                      x87_case("fmulp st1, st0", values, cw=0x027f, capture_c1=True)))
+    cases.append(("x87_pc53_mul_c1_0_signed_zero", x87_case(
+        "fmulp st1, st0", [(top_bit, 0x3fff), (0, 0x8000)], cw=0x027f, status=0x220, capture_c1=True)))
+    cases.append(("x87_pc53_mul_c1_0_different_sse_round", x87_case("""
+        mov dword [rel scratch_buf + 496], 0x3f81
+        ldmxcsr [rel scratch_buf + 496]
+        fmul st0, st1
+        stmxcsr [rel scratch_buf + 496]
+        mov edi, [rel scratch_buf + 496]
+    """, [(top_bit + 0x800, 0x3fff)] * 2, cw=0x027f, capture_c1=True)))
+    cases.append(("x87_pc53_mul_c1_0_preexisting_sse_ixc", x87_case("""
+        mov dword [rel scratch_buf + 496], 0x1fa1
+        ldmxcsr [rel scratch_buf + 496]
+        fmul st0, st1
+        stmxcsr [rel scratch_buf + 496]
+        mov edi, [rel scratch_buf + 496]
+    """, [(top_bit + 0x800, 0x3fff)] * 2, cw=0x027f, capture_c1=True)))
+    return cases
+
+
+def x87_tests():
+    one = (0x8000000000000000, 0x3fff)
+    precise = (0x8000000000000002, 0x3fff)
+    snan = (0x8000000000123456, 0xffff)
+    inf = (0x8000000000000000, 0x7fff)
+    neg_zero = (0, 0x8000)
+    denormal = (1, 0)
+    tests = [
+        ("x87_fp80_stack_alias_top_wrap", x87_case("""
+            fld st1
+            fxch st2
+            fst st3
+            fstp st1
+            fxch st2
+        """, [one, precise, denormal], top=3)),
+        ("x87_preserve_snan_infinity_signed_zero_denormal", x87_case("""
+            fld st3
+            fxch st1
+            fstp st4
+            fxch st2
+        """, [snan, inf, neg_zero, denormal], top=7)),
+        ("x87_exact_add_pop_chain", x87_case("""
+            fld st0
+            faddp st1, st0
+            fld st0
+            faddp st1, st0
+            fxch st1
+        """, [precise, one], top=6)),
+        ("x87_add_preserve_bit_63", x87_case("""
+            fld st0
+            faddp st1, st0
+            fxch st1
+            fstp st1
+        """, [precise, one])),
+        ("x87_masked_stack_underflow", x87_case("""
+            fxch st2
+            fstp st1
+        """, [one], top=2)),
+        ("x87_masked_stack_overflow", x87_case("""
+            fld st0
+            fxch st1
+            fstp st2
+        """, [one] * 8, top=5)),
+        ("x87_invalid_snan_arithmetic", x87_case("""
+            fld st0
+            faddp st1, st0
+            fxch st1
+        """, [snan, inf])),
+        ("x87_across_tb_control_word_and_restore", x87_case("""
+            fld st1
+            fxch st2
+            jmp .next
+            align 4096
+        .next:
+            fnstcw [rel scratch_buf + 496]
+            or word [rel scratch_buf + 496], 0x0c00
+            fldcw [rel scratch_buf + 496]
+            fstp st2
+            fxch st1
+        """, [one, precise], top=2)),
+    ]
+    tests.append(("x87_interrupt_saves_and_restores_state", x87_case(
+        x87_interrupt(0x40, """
+            fxsave64 [rel xsave_buf + 1536]
+            fninit
+            fxrstor64 [rel xsave_buf + 1536]
+        """, """
+            fld st0
+            faddp st1, st0
+            int 0x40
+            fstp st1
+            fld st0
+        """), [precise, one], top=7)))
+    tests.append(("x87_pending_mf_before_register_region", x87_case(
+        x87_interrupt(0x10, "fnclex", """
+            mov rax, cr0
+            or eax, 0x20
+            mov cr0, rax
+            fwait
+            fld st0
+            faddp st1, st0
+        """), [one, precise], cw=0x037e, status=0x8081)))
+    tests.append(("x87_pending_mf_at_waiting_register_instruction", x87_case(
+        x87_interrupt(0x10, "fnclex", """
+            mov rax, cr0
+            or eax, 0x20
+            mov cr0, rax
+            fld st0
+            faddp st1, st0
+            fnclex
+        """), [one, precise], cw=0x037e, status=0x8081)))
+    tests.extend([
+        ("x87_fld_m32_region_normal", x87_case("""
+            mov dword [rel scratch_buf + 496], 0x3f800001
+            fld dword [rel scratch_buf + 496]
+            fxch st1
+            fld st0
+            fstp st2
+        """, [precise], top=1)),
+        ("x87_fld_m64_region_negative_zero", x87_case("""
+            mov rax, 0x8000000000000000
+            mov [rel scratch_buf + 496], rax
+            fld qword [rel scratch_buf + 496]
+            fxch st1
+            fstp st1
+        """, [precise], top=3)),
+        ("x87_fld_m32_region_denormal_slow_path", x87_case("""
+            mov dword [rel scratch_buf + 496], 1
+            fld dword [rel scratch_buf + 496]
+            fxch st1
+            fstp st1
+        """, [precise], top=4)),
+        ("x87_fld_page_fault_before_region_commit", x87_case(
+            x87_interrupt(14, """
+                fxsave64 [rel xsave_buf + 1536]
+                movzx edi, byte [rel xsave_buf + 1540]
+                mov rax, 0xffff800000192010
+                mov qword [rax], 0x200083
+                add rsp, 8
+            """, """
+                mov rax, 0xffff800000200000
+                mov dword [rax], 0x3f800001
+                mov esi, 0x400000
+                fld dword [rsi]
+                fld st0
+                fstp st2
+            """), [precise], top=2)),
+        ("x87_external_timer_interrupt_with_live_regions", x87_case(
+            x87_interrupt(0x20, """
+                fxsave64 [rel xsave_buf + 1536]
+                fninit
+                fxrstor64 [rel xsave_buf + 1536]
+                mov al, 0x20
+                out 0x20, al
+            """, """
+                mov al, 0x11
+                out 0x20, al
+                out 0xa0, al
+                mov al, 0x20
+                out 0x21, al
+                mov al, 0x28
+                out 0xa1, al
+                mov al, 4
+                out 0x21, al
+                mov al, 2
+                out 0xa1, al
+                mov al, 1
+                out 0x21, al
+                out 0xa1, al
+                mov al, 0xfe
+                out 0x21, al
+                mov al, 0xff
+                out 0xa1, al
+                mov al, 0x30
+                out 0x43, al
+                xor eax, eax
+                out 0x40, al
+                mov al, 0x08
+                out 0x40, al
+                mov ecx, 2000000
+                sti
+            .keep_running:
+                fld st0
+                fxch st1
+                fstp st1
+                test edx, edx
+                jnz .interrupted
+                dec ecx
+                jnz .keep_running
+            .interrupted:
+                cli
+            """), [precise, one], top=7)),
+    ])
+    tests.append(("x87_pc64_fldt_add_cancel_fstpt", x87_case("""
+        mov rax, 0x8000000000000000
+        mov [rel scratch_buf + 416], rax
+        mov word [rel scratch_buf + 424], 0x403b ; 2^60
+        mov [rel scratch_buf + 432], rax
+        mov word [rel scratch_buf + 440], 0x3fff ; 1.0
+        fld tword [rel scratch_buf + 416]
+        fld tword [rel scratch_buf + 432]
+        faddp st1, st0
+        fld tword [rel scratch_buf + 416]
+        fsubp st1, st0
+        fstp tword [rel scratch_buf + 448]
+        mov rsi, [rel scratch_buf + 448]
+        movzx edi, word [rel scratch_buf + 456]
+    """, [])))
+    tests.append(("x87_fldt_fxch_fstpt_preserves_low_bits", x87_case("""
+        mov rax, 0x8000000000000008 ; 2^60 + 1
+        mov [rel scratch_buf + 416], rax
+        mov word [rel scratch_buf + 424], 0x403b
+        fld tword [rel scratch_buf + 416]
+        fxch st1
+        fxch st1
+        fstp tword [rel scratch_buf + 448]
+        mov rsi, [rel scratch_buf + 448]
+        movzx edi, word [rel scratch_buf + 456]
+    """, [one])))
+    tests.append(("x87_pc64_fadd_m64_fsub_m64", x87_case("""
+        mov rax, 0x3ff0000000000000 ; 1.0
+        mov [rel scratch_buf + 416], rax
+        mov rax, 0x43b0000000000000 ; 2^60
+        mov [rel scratch_buf + 432], rax
+        fadd qword [rel scratch_buf + 416]
+        fsub qword [rel scratch_buf + 432]
+    """, [(0x8000000000000000, 0x403b)])))
+    for pc in (0, 2, 3):
+        for rc in range(4):
+            tests.append((f"x87_pc{pc}_rc{rc}_halfway", x87_case("""
+                fld st0
+                faddp st1, st0
+                fxch st1
+            """, [(0x8000000000000000 | (1 << {0: 39, 2: 10, 3: 0}[pc]), 0x3fff), one],
+                cw=0x007f | pc << 8 | rc << 10)))
+    half = (0x8000000000000000, 0x3fca)
+    three_halves = (0xc000000000000000, 0x3fcb)
+    for label, values, op, status in (
+        ("ties_even_down", [one, half], "fadd st0, st1", 0),
+        ("ties_even_up", [one, three_halves], "faddp st1, st0", 0),
+        ("negative_up", [(one[0], 0xbfff), (three_halves[0], 0xbfcb)], "faddp st1, st0", 0),
+        ("exact_clears_c1", [one, one], "fadd st1, st0", 0x220),
+        ("cancels_to_zero", [one, (one[0], 0xbfff)], "fadd st0, st1", 0),
+        ("negative_zero", [neg_zero, neg_zero], "faddp st1, st0", 0),
+    ):
+        tests.append((f"x87_pc53_add_{label}", x87_case(op, values, cw=0x023f, status=status,
+                                                       capture_c1=True)))
+    for label, values, cw in (
+        ("wide_exponent", [(one[0], 0x444b), (one[0], 0x444b)], 0x023f),
+        ("extra_significand_bits", [precise, half], 0x023f),
+        ("directed_rounding", [one, half], 0x0a3f),
+        ("infinity", [one, inf], 0x023f),
+    ):
+        tests.append((f"x87_pc53_slow_{label}", x87_case("faddp st1, st0", values, cw=cw)))
+    tests.append(("x87_pc53_add_preserves_sse_status", x87_case("""
+        mov dword [rel scratch_buf + 496], 0x1f81
+        ldmxcsr [rel scratch_buf + 496]
+        faddp st1, st0
+        stmxcsr [rel scratch_buf + 496]
+        mov edi, [rel scratch_buf + 496]
+    """, [one, three_halves], cw=0x023f, capture_c1=True)))
+    tests.append(("x87_pc53_add_cached", x87_case("""
+        mov rax, 0x3ff0000000000000
+        mov [rel scratch_buf + 480], rax
+        mov rax, 0x3cb8000000000000
+        mov [rel scratch_buf + 488], rax
+        fld qword [rel scratch_buf + 480]
+        fld qword [rel scratch_buf + 488]
+        faddp st1, st0
+    """, [], cw=0x023f, capture_c1=True)))
+    adjacent = (0x8000000000000800, 0x3fff)
+    for label, op, values in (
+        ("multiply_rounds_down", "fmulp st1, st0", [adjacent, adjacent]),
+        ("multiply_rounds_up", "fmul st0, st1", [adjacent, (0xe000000000000000, 0x3fff)]),
+        ("subtract", "fsub st0, st1", [one, half]),
+        ("reverse_subtract_pop", "fsubrp st1, st0", [one, half]),
+    ):
+        tests.append((f"x87_pc53_add_{label}", x87_case(op, values, cw=0x023f, capture_c1=True)))
+    for label, data, op in (
+        ("memory_m32", "mov dword [rel scratch_buf + 496], 0x3fc00000", "fmul dword [rel scratch_buf + 496]"),
+        ("memory_m64", "mov rax, 0x3cb8000000000000\nmov [rel scratch_buf + 496], rax",
+         "fadd qword [rel scratch_buf + 496]"),
+        ("memory_int16", "mov word [rel scratch_buf + 496], -7", "fisub word [rel scratch_buf + 496]"),
+        ("memory_int32", "mov dword [rel scratch_buf + 496], -123456789", "fimul dword [rel scratch_buf + 496]"),
+    ):
+        tests.append((f"x87_pc53_add_{label}", x87_case(f"{data}\n{op}", [one], cw=0x023f, capture_c1=True)))
+    tests.append(("x87_pc53_add_preserves_set_sse_ixc", x87_case("""
+        mov dword [rel scratch_buf + 496], 0x1fa1
+        ldmxcsr [rel scratch_buf + 496]
+        faddp st1, st0
+        stmxcsr [rel scratch_buf + 496]
+        mov edi, [rel scratch_buf + 496]
+    """, [one, three_halves], cw=0x023f, capture_c1=True)))
+    tests.append(("x87_pc53_slow_respects_different_sse_rc", x87_case("""
+        mov dword [rel scratch_buf + 496], 0x3f80
+        ldmxcsr [rel scratch_buf + 496]
+        faddp st1, st0
+        stmxcsr [rel scratch_buf + 496]
+        mov edi, [rel scratch_buf + 496]
+    """, [one, three_halves], cw=0x023f)))
+    tests.append(("x87_pc53_slow_multiply_wide_exponent", x87_case(
+        "fmulp st1, st0", [(one[0], 0x4257), (one[0], 0x4257)], cw=0x023f)))
+    tests.append(("x87_pc53_memory_page_fault", x87_case(
+        x87_interrupt(14, """
+            fxsave64 [rel xsave_buf + 1536]
+            movzx edi, byte [rel xsave_buf + 1540]
+            mov rax, 0xffff800000192018
+            mov qword [rax], 0x200083
+            add rsp, 8
+        """, """
+            mov rax, 0xffff800000200000
+            mov dword [rax], 0x3f800000
+            mov esi, 0x600000
+            fadd dword [rsi]
+        """), [one], top=2, cw=0x023f)))
+    return tests + x87_fp80_mul_tests() + x87_pc53_integer_mul_tests()
+
+
 def main():
     use_ymm = "--ymm" in sys.argv
-    tests = list(BASELINE_TESTS)
+    use_x87 = "--x87" in sys.argv
+    tests = x87_tests() if use_x87 else list(BASELINE_TESTS)
     with tempfile.TemporaryDirectory(prefix="ext-diff-") as tmp:
         asm_path = os.path.join(tmp, "test.asm")
         obj_path = os.path.join(tmp, "test.o")
@@ -1763,7 +2215,7 @@ def main():
         tally_path = os.path.join(tmp, "dut.tally")
 
         with open(asm_path, "w") as f:
-            f.write(build_asm(tests, use_ymm=use_ymm))
+            f.write(build_asm(tests, use_ymm=use_ymm, xsave_bytes=2048 if use_x87 else 1024))
 
         with open(ld_path, "w") as f:
             f.write(
@@ -1793,6 +2245,56 @@ def main():
 
         diffs = 0
         for i, (name, _) in enumerate(tests):
+            # TCG's register FLD/FXCH helpers do not check stack overflow/
+            # underflow. Assert the SDM's masked response on the DUT, and
+            # compare the rest of the output as usual.
+            if name in ("x87_masked_stack_underflow", "x87_masked_stack_overflow"):
+                tcg_fields = tcg_out[i].split()
+                dut_fields = dut_out[i].split()
+                expected_masked = (int(dut_fields[4], 16) & 0x41) == 0x41 and (
+                    int(dut_fields[8], 16), int(dut_fields[9], 16)
+                ) == (0xc000000000000000, 0xffff)
+                if expected_masked:
+                    for k in (4, 8, 9):
+                        tcg_fields[k] = dut_fields[k]
+                    tcg_out[i] = " ".join(tcg_fields)
+            if name in ("x87_pending_mf_before_register_region",
+                        "x87_interrupt_saves_and_restores_state",
+                        "x87_fld_page_fault_before_region_commit", "x87_pc53_memory_page_fault",
+                        "x87_external_timer_interrupt_with_live_regions"):
+                for label, row in (("TCG", tcg_out[i]), ("HVDBT", dut_out[i])):
+                    if int(row.split()[3], 16) != 1:
+                        print(f"FAIL [{i:02d}] {name}: {label} handler did not run exactly once")
+                        diffs += 1
+            if name in ("x87_fld_page_fault_before_region_commit", "x87_pc53_memory_page_fault") and int(dut_out[i].split()[7], 16) != 4:
+                print(f"FAIL [{i:02d}] {name}: page fault saw modified x87 tags")
+                diffs += 1
+            if name == "x87_pending_mf_at_waiting_register_instruction":
+                tcg_fields, dut_fields = tcg_out[i].split(), dut_out[i].split()
+                if int(dut_fields[3], 16) != 1:
+                    print(f"FAIL [{i:02d}] {name}: HVDBT did not deliver #MF")
+                    diffs += 1
+                # TCG lacks the pending-exception check in register FLD. Its
+                # explicit FWAIT behavior is independently checked above.
+                tcg_fields[3] = dut_fields[3]
+                tcg_out[i] = " ".join(tcg_fields)
+            if name.startswith(("x87_pc53_add_", "x87_fp80_mul_c1_", "x87_pc53_mul_c1_")):
+                expected_c1 = 0x200 if name in ("x87_pc53_add_ties_even_up",
+                                                "x87_pc53_add_negative_up",
+                                                "x87_pc53_add_preserves_sse_status",
+                                                "x87_pc53_add_preserves_set_sse_ixc",
+                                                "x87_pc53_add_cached",
+                                                "x87_pc53_add_multiply_rounds_up",
+                                                "x87_pc53_add_memory_m64") else 0
+                if name.startswith(("x87_fp80_mul_c1_", "x87_pc53_mul_c1_")):
+                    expected_c1 = 0x200 if name.split("_")[4] == "1" else 0
+                tcg_fields, dut_fields = tcg_out[i].split(), dut_out[i].split()
+                if int(dut_fields[15], 16) & 0x200 != expected_c1:
+                    print(f"FAIL [{i:02d}] {name}: unexpected x87 C1")
+                    diffs += 1
+                # TCG does not derive C1 from the direction of the rounding.
+                tcg_fields[15] = dut_fields[15] = "0000000000000000"
+                tcg_out[i], dut_out[i] = " ".join(tcg_fields), " ".join(dut_fields)
             if tcg_out[i] != dut_out[i]:
                 print(f"MISMATCH in [{i}] {name}:")
                 print(f"  TCG: {tcg_out[i]}")
@@ -1801,11 +2303,22 @@ def main():
             else:
                 print(f"PASS [{i:02d}] {name}")
 
+        if use_x87 and not os.path.exists(tally_path):
+            print("FAIL: no HVDBT tally to verify the fast and slow x87 paths")
+            diffs += 1
         if os.path.exists(tally_path):
             tally_txt = open(tally_path).read()
             m = re.search(r"== stops and fallbacks.*?\n(.*?)\n\n", tally_txt, re.S)
             if m:
                 print("Tally stops/fallbacks:\n" + m.group(1))
+            if use_x87:
+                for counter in ("x87_region_commits", "x87_region_slow_entries", "x87_pc53_add", "x87_pc53_mul", "x87_pc53_mul_hw", "x87_fp80_mul"):
+                    count = sum(int(value) for value in re.findall(rf"^{counter} (\d+)$", tally_txt, re.M))
+                    minimum = {"x87_pc53_add": 14, "x87_pc53_mul": 23, "x87_fp80_mul": 30}.get(counter, 1)
+                    print(f"{counter}: {count}")
+                    if count < minimum:
+                        print(f"FAIL: expected at least {minimum} for {counter}")
+                        diffs += 1
             # A page-edge VEX that is already implemented must stay in the engine.
             # Falling back matches TCG bit-for-bit, so the line compare above cannot see it.
             edge_fb = []
@@ -1829,7 +2342,10 @@ def main():
 
         if diffs:
             sys.exit(1)
-        print(f"ALL {len(tests)} DIFFERENTIAL TESTS PASSED (0 bit differences)!")
+        if use_x87:
+            print(f"ALL {len(tests)} X87 CASES PASSED (TCG comparisons and explicit SDM checks)!")
+        else:
+            print(f"ALL {len(tests)} DIFFERENTIAL TESTS PASSED (0 bit differences)!")
 
 
 if __name__ == "__main__":

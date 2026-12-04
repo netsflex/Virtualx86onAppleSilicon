@@ -278,6 +278,9 @@ enum {
 #define SHIFT_HELPER_PROFILE_MARK (1ULL << 18)
 #define SHIFT_HELPER_PROFILE_BUCKETS 256
 
+// SVC_X87 literal flag: delegate unmasked operations before changing x87 state.
+#define X87_REQUIRE_MASKED (1u << 19)
+
 // Hypervisor calls from monitor to host: hvc #code, arguments and results in EngineCtx.req.
 enum {
     HC_NONE = 0,
@@ -547,6 +550,13 @@ typedef struct {
     uint32_t hybrid_fast_ipi_pad;
     uint64_t stat_fast_ipi_el1;      // Fast IPIs delivered purely in EL1 with 0 VM exits
     uint64_t stat_fast_ipi_kick;     // Fast IPIs delivered via lockless batched HC_IPI_KICK
+    uint64_t stat_x87_region_host_words;
+    uint64_t stat_x87_region_commit;
+    uint64_t stat_x87_region_slow;
+    uint64_t stat_x87_cache_sync;
+    uint64_t stat_x87_pc53_add, stat_x87_pc53_mul;
+    uint64_t stat_x87_fp80_mul;
+    uint64_t stat_x87_pc53_mul_hw;
 } EngineCtx;
 // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
 typedef struct {

@@ -389,6 +389,8 @@ void emit_stmxcsr_s0(void);
 // Control-only STMXCSR (skips MRS FPSR when sticky bits [5:0] are provably dead & overwritten in-block).
 void emit_stmxcsr_ctrl_only_s0(void);
 void emit_x87(const Insn *in); // OP_X87
+enum { X87_REGION_LIMIT = 8 };
+int emit_x87_region(const Insn *list, int max);
 // 1: translated into *in. 0: not this translator's instruction. -1: the fetched
 // bytes run off a page, so the caller must raise a fetch fault and try again.
 int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail);

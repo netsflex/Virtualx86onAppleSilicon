@@ -21,8 +21,8 @@ extern "C" {
 #endif
 
 #define AOT_MAGIC_STR "HVDBTAOT"
-#define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 11U
+#define AOT_FORMAT_VERSION 8U
+#define AOT_EMITTER_EPOCH 12U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU

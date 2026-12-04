@@ -1,6 +1,7 @@
-// x87 in the monitor: 80-bit arithmetic on integers, included by monitor.c. Every exception here is masked: an
-// operation with one unmasked, or one pending, goes to TCG before it starts (see x87_op), since only TCG raises #MF. So
-// each response below is the SDM's masked one, and all state is in EngineCtx.
+// x87 in the monitor: 80-bit arithmetic on integers, included by monitor.c.
+// The arithmetic routines implement the SDM's masked responses. For
+// speculative region exits x87_op checks the masks before evaluation and
+// handles pending exceptions before changing architectural state.
 #include "x87_helper_profile.h"
 typedef unsigned __int128 u128;
 typedef int32_t i32;
@@ -982,6 +983,8 @@ static void x87_flush_fast_cache(void) {
     if (!mask)
         return;
     c->fp_d_valid = 0;
+    if (c->profile_x87_helpers)
+        c->stat_x87_cache_sync++;
     for (u32 p = 0; p < 8; p++) {
         if (!(mask & (1ULL << p)))
             continue;
@@ -1017,7 +1020,16 @@ static void x87_op(void) {
     bool control = mem ? (esc == 1 && reg >= 4) || (esc == 5 && reg >= 4)
                        : (esc == 3 && (m == 0xE2 || m == 0xE3)) || (esc == 7 && m == 0xE0);
     if (!control) {
-        if (c->fsw & FE_ES)
+        if (c->fsw & FE_ES) {
+            // TCG does not check ES in every waiting opcode. The speculative
+            // region has not committed any part of this instruction.
+            if ((lit0 & X87_REQUIRE_MASKED) && (c->cr0 & 0x20)) { // CR0.NE
+                deliver(16, 0, false, rip, false);
+                return;
+            }
+            fp_cannot(rip, op, FB_X87, 16);
+        }
+        if ((lit0 & X87_REQUIRE_MASKED) && (c->fcw & 0x3F) != 0x3F)
             fp_cannot(rip, op, FB_X87, 16);
         c->fop = (u16)op;
         c->fip = rip;

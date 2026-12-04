@@ -1499,6 +1499,13 @@ public final class Engine {
             snap.irets = c.stat_iret
             snap.smc_events = c.stat_smc
             snap.mon_wait_ticks = c.stat_mon_wait
+            snap.x87_region_commit = c.stat_x87_region_commit
+            snap.x87_region_slow = c.stat_x87_region_slow
+            snap.x87_cache_sync = c.stat_x87_cache_sync
+            snap.x87_pc53_add = c.stat_x87_pc53_add
+            snap.x87_pc53_mul = c.stat_x87_pc53_mul + c.stat_x87_pc53_mul_hw
+            snap.x87_pc53_mul_hw = c.stat_x87_pc53_mul_hw
+            snap.x87_region_host_words = c.stat_x87_region_host_words
             withUnsafeMutableBytes(of: &snap.hc_count) { dst in
                 eng.hostCallCount.withUnsafeBytes { dst.copyMemory(from: $0) }
             }

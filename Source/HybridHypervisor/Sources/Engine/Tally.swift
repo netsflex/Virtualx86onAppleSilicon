@@ -616,6 +616,14 @@ public final class Tally: @unchecked Sendable {
         }
         o += "\n"
 
+        if c.profile_x87_helpers != 0 {
+            o += "x87_fp80_mul \(c.stat_x87_fp80_mul)\n"
+            o += "x87_pc53_mul \(c.stat_x87_pc53_mul + c.stat_x87_pc53_mul_hw)\n"
+            o += "x87_pc53_mul_hw \(c.stat_x87_pc53_mul_hw)\n"
+            o += "x87_pc53_add \(c.stat_x87_pc53_add)\n"
+            o += "x87_region_commits \(c.stat_x87_region_commit)\n"
+            o += "x87_region_slow_entries \(c.stat_x87_region_slow)\n"
+        }
         o += "== other counters ==\n"
         let counters: [(String, UInt64)] = [
             ("vm exits", engine.exitCount), ("fallbacks", fallbacks), ("boundary stops", boundaries),

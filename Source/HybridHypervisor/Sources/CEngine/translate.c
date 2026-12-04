@@ -26,6 +26,7 @@ typedef struct {
     void (*emit_sse)(const Insn *in, int live);
     void (*sse_aes_flush_all)(void);
     void (*emit_x87)(const Insn *in);
+    int (*emit_x87_region)(const Insn *in, int max);
     void (*emit_ext)(const Insn *in, int live);
     void (*movimm)(int rd, u64 v);
     void (*emit_parity)(int rd);
@@ -38,6 +39,7 @@ static TrBackend tr_be = {
     .emit_sse = emit_sse,
     .sse_aes_flush_all = sse_aes_flush_all,
     .emit_x87 = emit_x87,
+    .emit_x87_region = emit_x87_region,
     .emit_ext = emit_ext,
     .movimm = movimm,
     .emit_parity = emit_parity,
@@ -58,6 +60,7 @@ bool tr_reload_backend(const char *dylib_path) {
         .emit_sse = dlsym(h, "emit_sse"),
         .sse_aes_flush_all = dlsym(h, "sse_aes_flush_all"),
         .emit_x87 = dlsym(h, "emit_x87"),
+        .emit_x87_region = dlsym(h, "emit_x87_region"), // optional for older plugins
         .emit_ext = dlsym(h, "emit_ext"),
         .movimm = dlsym(h, "movimm"),
         .emit_parity = dlsym(h, "emit_parity"),
@@ -2301,6 +2304,16 @@ static inline u64 t2_current_epoch(u32 part, u32 p0_slot) {
     return __atomic_load_n(&t2_epoch[part], __ATOMIC_RELAXED);
 }
 
+static int x87_region_extent(const Insn *list, int i, int count,
+                             const bool *is_target, int t2_head) {
+    int end = i + 1;
+    while (end < count - 1 && end < i + X87_REGION_LIMIT && !is_target[end] &&
+           end != t2_head && list[end - 1].next == list[end].rip)
+        end++;
+    // The instruction after the region supplies a canonical PC-map boundary.
+    return end - i;
+}
+
 // ---- Persistent AOT Cache Helpers ----
 static u32 aot_build_mode_bits(int cpl, bool compat, bool is_t2) {
     u32 m = (u32)(cpl & 3);
@@ -2848,6 +2861,19 @@ static void emit_cold_block(int key, u64 rip, u64 page, int cpl, bool single, u6
                     pcmap_suppress_until = sxt_dead_until;
                 tr_zext8 = tr_zext16 = 0;
                 i += sxt_consumed - 1;
+                fused = true;
+            }
+        }
+        if (!fused && !single && in->op == OP_X87 && i + 1 < count && tr_be.emit_x87_region) {
+            int n = tr_be.emit_x87_region(in, x87_region_extent(list, i, count, is_target, t2_head_i));
+            if (n) {
+                for (int k = 1; k < n; k++) {
+                    insn_arm[i + k] = insn_arm[i];
+                    block_stats_add_insn(sdelta, OP_X87);
+                }
+                i += n - 1;
+                tr_ad_page = ~0ULL;
+                tr_zext8 = tr_zext16 = 0;
                 fused = true;
             }
         }
@@ -4760,6 +4786,20 @@ static TrResult do_translate(int key, int view, u64 cr3, int cpl, u64 rip, bool 
                     pcmap_suppress_until = sxt_dead_until;
                 tr_zext8 = tr_zext16 = 0;
                 i += sxt_consumed - 1;
+                fused = true;
+            }
+        }
+        if (!fused && !single && in->op == OP_X87 && i + 1 < count && tr_be.emit_x87_region) {
+            int n = tr_be.emit_x87_region(in, x87_region_extent(list, i, count, is_target, t2_head_i));
+            if (n) {
+                for (int k = 1; k < n; k++) {
+                    insn_arm[i + k] = insn_arm[i];
+                    stats.op_insns[OP_X87]++;
+                    stats.insns++;
+                }
+                i += n - 1;
+                tr_ad_page = ~0ULL;
+                tr_zext8 = tr_zext16 = 0;
                 fused = true;
             }
         }

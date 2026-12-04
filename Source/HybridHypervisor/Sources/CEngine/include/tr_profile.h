@@ -41,6 +41,8 @@ typedef struct {
     uint64_t hc_count[32];
     uint64_t hc_ticks[32];
     uint64_t svc_count[128];
+    uint64_t x87_region_commit, x87_region_slow, x87_cache_sync, x87_region_host_words;
+    uint64_t x87_pc53_add, x87_pc53_mul, x87_pc53_mul_hw;
 } TrProfVcpuSnap;
 
 // Tier-2 eligibility / rejection diagnosis for a hot Tier-1 block.

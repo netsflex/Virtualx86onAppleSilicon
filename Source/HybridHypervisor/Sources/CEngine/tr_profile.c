@@ -786,6 +786,9 @@ int64_t tr_profile_dump(const char *tag, const TrProfVcpuSnap *cur_snaps, uint32
     uint64_t tot_hc_cnt[32] = {0}, tot_svc_cnt[128] = {0};
     uint64_t tot_exits = 0, tot_fills = 0, tot_cr3 = 0, tot_syscalls = 0, tot_irets = 0, tot_smc = 0;
 
+    uint64_t x87_region_commit = 0, x87_region_slow = 0, x87_cache_sync = 0, x87_region_host_words = 0;
+
+    uint64_t x87_pc53_add = 0, x87_pc53_mul = 0, x87_pc53_mul_hw = 0;
     if (cur_snaps && nvcpus > 0) {
         uint32_t n = nvcpus < MAX_VCPUS ? nvcpus : MAX_VCPUS;
         for (uint32_t i = 0; i < n; i++) {
@@ -804,6 +807,13 @@ int64_t tr_profile_dump(const char *tag, const TrProfVcpuSnap *cur_snaps, uint32
             tot_syscalls   += diff_u64(c->syscalls,     b ? b->syscalls : 0);
             tot_irets      += diff_u64(c->irets,        b ? b->irets : 0);
             tot_smc        += diff_u64(c->smc_events,   b ? b->smc_events : 0);
+            x87_pc53_mul_hw += diff_u64(c->x87_pc53_mul_hw, b ? b->x87_pc53_mul_hw : 0);
+            x87_pc53_mul += diff_u64(c->x87_pc53_mul, b ? b->x87_pc53_mul : 0);
+            x87_pc53_add += diff_u64(c->x87_pc53_add, b ? b->x87_pc53_add : 0);
+            x87_region_host_words += diff_u64(c->x87_region_host_words, b ? b->x87_region_host_words : 0);
+            x87_region_commit += diff_u64(c->x87_region_commit, b ? b->x87_region_commit : 0);
+            x87_region_slow += diff_u64(c->x87_region_slow, b ? b->x87_region_slow : 0);
+            x87_cache_sync += diff_u64(c->x87_cache_sync, b ? b->x87_cache_sync : 0);
             for (int k = 0; k < 32; k++) {
                 uint64_t dc = diff_u64(c->hc_count[k], b ? b->hc_count[k] : 0);
                 double ds = (double)diff_u64(c->hc_ticks[k], b ? b->hc_ticks[k] : 0) / PROF_TICK_HZ;
@@ -911,6 +921,11 @@ int64_t tr_profile_dump(const char *tag, const TrProfVcpuSnap *cur_snaps, uint32
                 tot_el0_pure_s, tot_el1_svc_s, tot_el1_dabt_s, tot_el1_irq_s, tot_hc_sum_s, tot_tr_wait_s, tot_mon_wait_s);
         fprintf(fjson, "  \"counters\": {\"vm_exits\": %" PRIu64 ", \"shadow_fills\": %" PRIu64 ", \"cr3_writes\": %" PRIu64 ", \"syscalls\": %" PRIu64 ", \"irets\": %" PRIu64 ", \"smc\": %" PRIu64 "},\n",
                 tot_exits, tot_fills, tot_cr3, tot_syscalls, tot_irets, tot_smc);
+        fprintf(fjson, "  \"x87\": {\"svc_entries\": %" PRIu64 ", \"region_commits\": %" PRIu64
+                       ", \"region_slow_entries\": %" PRIu64 ", \"legacy_cache_flushes\": %" PRIu64
+                       ", \"fast_region_host_words\": %" PRIu64 ", \"pc53_add_sub\": %" PRIu64
+                       ", \"pc53_mul\": %" PRIu64 ", \"pc53_mul_hw\": %" PRIu64 "},\n",
+                tot_svc_cnt[SVC_X87], x87_region_commit, x87_region_slow, x87_cache_sync, x87_region_host_words, x87_pc53_add, x87_pc53_mul, x87_pc53_mul_hw);
         fprintf(fjson, "  \"top_blocks\": [\n");
     }
 
