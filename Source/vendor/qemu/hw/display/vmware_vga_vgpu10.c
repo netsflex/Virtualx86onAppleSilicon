@@ -677,6 +677,18 @@ VMSVGA3DD3D10Level vmsvga3d_d3d10_resource_policy(
         level = max_level(level, VMSVGA3D_D3D10_LEVEL_11_1);
     }
 
+    /* Direct3D 11 rejects USAGE_DEFAULT / USAGE_DYNAMIC buffers with BindFlags == 0.
+     * Any buffer created solely for CPU/GPU transfers (no bind flags) must use
+     * STAGING (or an explicit bind flag for DYNAMIC) so CreateBuffer succeeds. */
+    if (!texture_resource && bind == 0 && usage != D3D10_USAGE_STAGING) {
+        if (usage == D3D10_USAGE_DYNAMIC) {
+            bind = D3D10_BIND_VERTEX_BUFFER;
+        } else {
+            usage = D3D10_USAGE_STAGING;
+            cpu = D3D10_CPU_ACCESS_READ | D3D10_CPU_ACCESS_WRITE;
+        }
+    }
+
     policy->usage = usage;
     policy->bind_flags = bind;
     policy->cpu_access_flags = cpu;
@@ -7391,46 +7403,65 @@ static void vmsvga3d_d3d10_pipeline_resources_views_ensure_live(
     struct vmsvga_state_s *s, uint32_t cid)
 {
     VMSVGA3DDXContext *context = vmsvga3d_dx_context(s, cid);
+    uint64_t dirty_res_mask =
+        VMSVGA3D_DX_CTX_F_STATE_RENDERTARGET |
+        VMSVGA3D_DX_CTX_F_STATE_CSTARGET |
+        VMSVGA3D_DX_CTX_F_STATE_SRVS |
+        VMSVGA3D_DX_CTX_F_STATE_VERTEXBUFFER |
+        VMSVGA3D_DX_CTX_F_STATE_INDEXBUFFER;
+    uint64_t dirty;
+    bool gen_changed;
     uint32_t stage;
     uint32_t slot;
 
-    if (context == NULL) {
+    if (context == NULL || s == NULL || s->svga3d == NULL) {
         return;
     }
 
-    if (context->shadow.renderState.depthStencilViewId != SVGA3D_INVALID_ID) {
-        (void)vmsvga3d_d3d10_dsv_realize_live(
-            s, cid, context->shadow.renderState.depthStencilViewId);
+    gen_changed = context->last_views_ensured_gen != s->svga3d->resource_generation;
+    dirty = context->renderer_dirty;
+    if (!gen_changed && (dirty & dirty_res_mask) == 0) {
+        return;
     }
 
-    for (slot = 0; slot < SVGA3D_MAX_SIMULTANEOUS_RENDER_TARGETS; slot++) {
-        uint32_t id = context->shadow.renderState.renderTargetViewIds[slot];
-
-        if (id != SVGA3D_INVALID_ID) {
-            (void)vmsvga3d_d3d10_rtv_realize_live(s, cid, id);
+    if (gen_changed || (dirty & VMSVGA3D_DX_CTX_F_STATE_RENDERTARGET) != 0) {
+        if (context->shadow.renderState.depthStencilViewId != SVGA3D_INVALID_ID) {
+            (void)vmsvga3d_d3d10_dsv_realize_live(
+                s, cid, context->shadow.renderState.depthStencilViewId);
         }
-    }
 
-    if (s->vgpu_generation == VMSVGA_VGPU_11) {
-        for (slot = 0; slot < context->uav_max_bound; slot++) {
-            uint32_t id = context->shadow.uaViewIds[slot];
+        for (slot = 0; slot < SVGA3D_MAX_SIMULTANEOUS_RENDER_TARGETS; slot++) {
+            uint32_t id = context->shadow.renderState.renderTargetViewIds[slot];
 
             if (id != SVGA3D_INVALID_ID) {
-                SVGACOTableDXUAViewEntry *entry =
-                    vmsvga3d_dx_cotable_entry_ptr(
-                        s, cid, SVGA_COTABLE_UAVIEW, id);
-                VMSVGA3DDxvkSurface *surface;
-                uint32_t array_elements;
-
-                if (entry != NULL &&
-                    vmsvga3d_d3d11_uav_surface_live(
-                        s, entry, &surface, &array_elements)) {
-                    (void)vmsvga3d_d3d11_uav_ensure_live(
-                        s->dxvk, cid, id, surface, entry, array_elements);
-                }
+                (void)vmsvga3d_d3d10_rtv_realize_live(s, cid, id);
             }
         }
 
+        if (s->vgpu_generation == VMSVGA_VGPU_11) {
+            for (slot = 0; slot < context->uav_max_bound; slot++) {
+                uint32_t id = context->shadow.uaViewIds[slot];
+
+                if (id != SVGA3D_INVALID_ID) {
+                    SVGACOTableDXUAViewEntry *entry =
+                        vmsvga3d_dx_cotable_entry_ptr(
+                            s, cid, SVGA_COTABLE_UAVIEW, id);
+                    VMSVGA3DDxvkSurface *surface;
+                    uint32_t array_elements;
+
+                    if (entry != NULL &&
+                        vmsvga3d_d3d11_uav_surface_live(
+                            s, entry, &surface, &array_elements)) {
+                        (void)vmsvga3d_d3d11_uav_ensure_live(
+                            s->dxvk, cid, id, surface, entry, array_elements);
+                    }
+                }
+            }
+        }
+    }
+
+    if (s->vgpu_generation == VMSVGA_VGPU_11 &&
+        (gen_changed || (dirty & VMSVGA3D_DX_CTX_F_STATE_CSTARGET) != 0)) {
         for (slot = 0; slot < context->cs_uav_max_bound; slot++) {
             uint32_t id = context->shadow.csuaViewIds[slot];
 
@@ -7451,28 +7482,43 @@ static void vmsvga3d_d3d10_pipeline_resources_views_ensure_live(
         }
     }
 
-    for (stage = 0; stage < SVGA3D_NUM_SHADERTYPE; stage++) {
-        for (slot = 0; slot < context->shader_resource_max_bound[stage]; slot++) {
-            uint32_t id = context->shadow.shaderState[stage].shaderResources[slot];
+    if (gen_changed || (dirty & VMSVGA3D_DX_CTX_F_STATE_SRVS) != 0) {
+        for (stage = 0; stage < SVGA3D_NUM_SHADERTYPE; stage++) {
+            uint64_t stage_dirty = VMSVGA3D_DX_CTX_F_STATE_SRV_VS << stage;
+            if (!gen_changed && (dirty & stage_dirty) == 0) {
+                continue;
+            }
+            for (slot = 0; slot < context->shader_resource_max_bound[stage];
+                 slot++) {
+                uint32_t id =
+                    context->shadow.shaderState[stage].shaderResources[slot];
 
-            if (id != SVGA3D_INVALID_ID) {
-                (void)vmsvga3d_d3d10_srv_realize_live(s, cid, id);
+                if (id != SVGA3D_INVALID_ID) {
+                    (void)vmsvga3d_d3d10_srv_realize_live(s, cid, id);
+                }
             }
         }
     }
 
-    for (slot = 0; slot < context->vertex_buffer_max_bound; slot++) {
-        uint32_t sid = context->shadow.inputAssembly.vertexBuffers[slot].bufferId;
+    if (gen_changed || (dirty & VMSVGA3D_DX_CTX_F_STATE_VERTEXBUFFER) != 0) {
+        for (slot = 0; slot < context->vertex_buffer_max_bound; slot++) {
+            uint32_t sid =
+                context->shadow.inputAssembly.vertexBuffers[slot].bufferId;
 
-        if (sid != SVGA3D_INVALID_ID) {
-            (void)vmsvga3d_d3d10_buffer_materialize_live(s, sid);
+            if (sid != SVGA3D_INVALID_ID) {
+                (void)vmsvga3d_d3d10_buffer_materialize_live(s, sid);
+            }
         }
     }
 
-    if (context->shadow.inputAssembly.indexBufferSid != SVGA3D_INVALID_ID) {
-        (void)vmsvga3d_d3d10_buffer_materialize_live(
-            s, context->shadow.inputAssembly.indexBufferSid);
+    if (gen_changed || (dirty & VMSVGA3D_DX_CTX_F_STATE_INDEXBUFFER) != 0) {
+        if (context->shadow.inputAssembly.indexBufferSid != SVGA3D_INVALID_ID) {
+            (void)vmsvga3d_d3d10_buffer_materialize_live(
+                s, context->shadow.inputAssembly.indexBufferSid);
+        }
     }
+
+    context->last_views_ensured_gen = s->svga3d->resource_generation;
 }
 
 static void vmsvga3d_d3d10_pipeline_output_targets_live(
@@ -7962,7 +8008,10 @@ static bool vmsvga3d_d3d10_shader_prepare_ps_live(
      */
     memset(bindings, 0, sizeof(bindings));
 
-    for (slot = 0; slot < SVGA3D_DX_MAX_SRVIEWS; slot++) {
+    uint32_t max_srv = MIN(context->shader_resource_max_bound[stage],
+                           (uint32_t)SVGA3D_DX_MAX_SRVIEWS);
+
+    for (slot = 0; slot < max_srv; slot++) {
         uint32_t view_id = context->shadow.shaderState[stage].shaderResources[slot];
         SVGACOTableDXSRViewEntry *entry;
         VMSVGA3DSurface *surface;
@@ -8502,7 +8551,10 @@ static bool vmsvga3d_d3d10_pipeline_variant_key_live(
         return false;
     }
 
-    memset(key, 0, sizeof(*key));
+    memset(key->shader_generations, 0, sizeof(key->shader_generations));
+    key->vs_input_count = 0;
+    key->ps_resource_count = 0;
+    memset(key->ps_output_types, 0, sizeof(key->ps_output_types));
     for (stage = 0; stage < VMSVGA3D_D3D10_PIPELINE_GRAPHICS_STAGES; stage++) {
         uint32_t shader_id = context->shadow.shaderState[stage].shaderId;
         uint32_t shader_type = stage + SVGA3D_SHADERTYPE_MIN;
@@ -8537,8 +8589,10 @@ static bool vmsvga3d_d3d10_pipeline_variant_key_live(
     {
         uint32_t ps_stage =
             (uint32_t)SVGA3D_SHADERTYPE_PS - (uint32_t)SVGA3D_SHADERTYPE_MIN;
+        uint32_t max_ps_srv = MIN(context->shader_resource_max_bound[ps_stage],
+                                  (uint32_t)SVGA3D_DX_MAX_SRVIEWS);
 
-        for (slot = 0; slot < SVGA3D_DX_MAX_SRVIEWS; slot++) {
+        for (slot = 0; slot < max_ps_srv; slot++) {
             uint32_t view_id =
                 context->shadow.shaderState[ps_stage].shaderResources[slot];
             SVGACOTableDXSRViewEntry *entry;
@@ -8547,11 +8601,15 @@ static bool vmsvga3d_d3d10_pipeline_variant_key_live(
             VMSVGA3DD3D10ShaderResourceBinding binding;
 
             if (view_id == SVGA3D_INVALID_ID) {
+                key->ps_resources[slot].resource_dimension = 0;
+                key->ps_resources[slot].return_type = 0;
                 continue;
             }
             entry = vmsvga3d_dx_cotable_entry_ptr(
                 s, cid, SVGA_COTABLE_SRVIEW, view_id);
             if (entry == NULL) {
+                key->ps_resources[slot].resource_dimension = 0;
+                key->ps_resources[slot].return_type = 0;
                 continue;
             }
             if (entry->sid == SVGA3D_INVALID_ID ||
@@ -9058,6 +9116,7 @@ static bool vmsvga3d_d3d10_pipeline_so_targets_live(
 
 static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
 {
+    static int profile_enabled = -1;
     struct vmsvga_perf_counters_s *p;
     struct vmsvga_perf_counters_s *l;
     struct vmsvga3d_dxvk_perf_s *d;
@@ -9065,6 +9124,14 @@ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
     int64_t now_us;
     uint64_t elapsed_ms;
     uint64_t interval_ms;
+
+    if (G_UNLIKELY(profile_enabled < 0)) {
+        profile_enabled =
+            g_strcmp0(g_getenv("VMVGA_PROFILE"), "1") == 0 ? 1 : 0;
+    }
+    if (!profile_enabled) {
+        return;
+    }
 
     if (s == NULL || s->dxvk == NULL) {
         return;
@@ -10200,6 +10267,9 @@ static bool vmsvga3d_d3d10_state_cotable_replay_live(
         break;
     }
 
+    if (s->svga3d != NULL) {
+        s->svga3d->resource_generation++;
+    }
     return true;
 }
 
@@ -10433,6 +10503,10 @@ static bool vmsvga3d_d3d10_handoff_d3d9_to_shadow_live(
     }
 
     for (subresource = 0; subresource < surface->mip_count; subresource++) {
+        if (!vmsvga3d_surface_image_ensure_data(
+                &surface->mips[subresource])) {
+            goto out;
+        }
         result = vmsvga3d_d3d9_runtime_readback_surface_image(
             s, surface, &surface->mips[subresource], subresource);
         if (result != VMSVGA3D_D3D9_ACCEL_COMPLETE) {
@@ -10455,6 +10529,9 @@ static bool vmsvga3d_d3d10_handoff_d3d9_to_shadow_live(
     }
 
     vmsvga3d_legacy_surface_evict(s, surface);
+    if (s->svga3d != NULL) {
+        s->svga3d->resource_generation++;
+    }
     VMVGA_TRACE_LOCAL(
         VMVGA_TRACE_3D,
         "COHERENCE op=handoff sid=%u from=d3d9 to=d3d11 subresources=%u result=OK",
@@ -10498,10 +10575,19 @@ static bool vmsvga3d_d3d10_buffer_materialize_live(
         return true;
     }
 
-    if (!vmsvga3d_d3d10_surface_info_live(surface, &surface_info) ||
-        !vmsvga3d_dx_resource_plan_live(
-            s, &surface_info, VMSVGA3D_D3D10_RESOURCE_USE_BUFFER,
-            &resource_plan) ||
+    VMSVGA3DD3D10ResourceUse buffer_use;
+
+    if (!vmsvga3d_d3d10_surface_info_live(surface, &surface_info)) {
+        return false;
+    }
+
+    buffer_use = d3d10_buffer_use_valid(surface_info.surface_flags,
+                                        VMSVGA3D_D3D10_RESOURCE_USE_BUFFER)
+                     ? VMSVGA3D_D3D10_RESOURCE_USE_BUFFER
+                     : VMSVGA3D_D3D10_RESOURCE_USE_GENERIC_BUFFER;
+
+    if (!vmsvga3d_dx_resource_plan_live(
+            s, &surface_info, buffer_use, &resource_plan) ||
         !vmsvga3d_d3d10_initial_subresources_live(
             surface, &resource_plan.primary, &initial_data,
             &initial_data_count)) {
@@ -10803,10 +10889,10 @@ static bool vmsvga3d_d3d10_recover_gb_surface_live(
      * surfaces have been released.  Do not rewrite the OTable here because it
      * may already contain a MOB binding established after the original DEFINE.
      */
-    vmsvga3d_surface_install(s, sid, surface_flags, format, face,
-                             multisample_count, multisample_pattern,
-                             autogen_filter, array_elements, mip_sizes,
-                             mip_count);
+    vmsvga3d_surface_install_gb(s, sid, surface_flags, format, face,
+                                multisample_count, multisample_pattern,
+                                autogen_filter, array_elements, mip_sizes,
+                                mip_count);
     g_free(mip_sizes);
 
     recovered = s->svga3d->surfaces[sid] != NULL;
@@ -12236,6 +12322,46 @@ static bool vmsvga3d_d3d10_constant_buffers_refresh_sid_live(
         s, sid, 0u, UINT32_MAX);
 }
 
+static const void *vmsvga3d_mob_direct_or_scratch(struct vmsvga_state_s *s,
+                                                 VMSVGA3DMob *mob,
+                                                 uint32_t offset,
+                                                 uint32_t size)
+{
+    const uint8_t *direct_ptr = vmsvga3d_mob_direct_ptr(mob, offset, size);
+    uint8_t *scratch;
+
+    if (direct_ptr != NULL) {
+        return direct_ptr;
+    }
+    scratch = vmsvga3d_upload_scratch(s->svga3d, (size_t)size);
+    if (scratch == NULL ||
+        !vmsvga3d_mob_read(s, mob, offset, scratch, size)) {
+        return NULL;
+    }
+    return scratch;
+}
+
+static bool vmsvga3d_d3d10_finish_zero_shadow_upload(
+    struct vmsvga_state_s *s, VMSVGA3DSurface *surface,
+    const SVGA3dCmdDXUpdateSubResource *command,
+    const VMSVGA3DD3D10UpdateLayout *layout, uint32_t shadow_mobid,
+    uint64_t xfer_bytes, int64_t t_mob0, int64_t t_mob1,
+    int64_t t_dxvk0, int64_t t_dxvk1)
+{
+    vmsvga3d_dxvk_d3d11_surface_set_subresource_gpu_dirty(
+        surface->dxvk_surface, 0, surface->mip_count, false);
+    surface->d3d11_buffer_shadow_mob_stale = true;
+    surface->d3d11_buffer_shadow_mobid = shadow_mobid;
+
+    s->perf.subres_calls++;
+    s->perf.subres_bytes += xfer_bytes;
+    s->perf.subres_mob_us += (uint64_t)(t_mob1 - t_mob0);
+    s->perf.subres_dxvk_us += (uint64_t)(t_dxvk1 - t_dxvk0);
+    (void)vmsvga3d_surface_changed_live(
+        s, command->sid, command->subResource, &layout->box);
+    return true;
+}
+
 static bool vmsvga3d_d3d10_update_subresource_live_range(
     struct vmsvga_state_s *s, const SVGA3dCmdDXUpdateSubResource *command,
     bool require_mob, uint32_t dirty_start, uint32_t dirty_end,
@@ -12380,17 +12506,17 @@ static bool vmsvga3d_d3d10_update_subresource_live_range(
     bool was_gpu_dirty = d3d11_resident &&
                          vmsvga3d_dxvk_d3d11_surface_subresource_gpu_dirty(
                              surface->dxvk_surface, command->subResource);
-
-    if (surface->format == SVGA3D_BUFFER && command->subResource == 0 &&
-        layout.depth_count == 1 && layout.row_count == 1 &&
-        d3d11_resident && !d3d9_resident && !was_gpu_dirty &&
-        !surface->d3d11_host_shadow_ahead_of_mob &&
+    bool can_zero_shadow =
+        command->subResource == 0 && d3d11_resident && !d3d9_resident &&
+        !was_gpu_dirty && !surface->d3d11_host_shadow_ahead_of_mob &&
         mob->gart_mapped_pages == 0 &&
         (surface->surface_flags & (SVGA3D_SURFACE_BIND_CONSTANT_BUFFER |
                                    SVGA3D_SURFACE_DRAWINDIRECT_ARGS)) == 0 &&
-        !VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {
+        !VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D);
+
+    if (can_zero_shadow && surface->format == SVGA3D_BUFFER &&
+        layout.depth_count == 1 && layout.row_count == 1) {
         uint64_t transfer_size = layout.row_bytes;
-        const uint8_t *direct_ptr;
         const void *upload_src;
         bool up_ok;
 
@@ -12403,19 +12529,10 @@ static bool vmsvga3d_d3d10_update_subresource_live_range(
         }
         xfer_bytes = transfer_size;
         t_mob0 = g_get_monotonic_time();
-        direct_ptr = vmsvga3d_mob_direct_ptr(mob, (uint32_t)subresource_offset,
-                                            (uint32_t)transfer_size);
-        if (direct_ptr != NULL) {
-            upload_src = direct_ptr;
-        } else {
-            uint8_t *scratch =
-                vmsvga3d_upload_scratch(s->svga3d, (size_t)transfer_size);
-            if (scratch == NULL ||
-                !vmsvga3d_mob_read(s, mob, (uint32_t)subresource_offset,
-                                   scratch, (uint32_t)transfer_size)) {
-                return false;
-            }
-            upload_src = scratch;
+        upload_src = vmsvga3d_mob_direct_or_scratch(
+            s, mob, (uint32_t)subresource_offset, (uint32_t)transfer_size);
+        if (upload_src == NULL) {
+            return false;
         }
         t_mob1 = g_get_monotonic_time();
 
@@ -12434,18 +12551,118 @@ static bool vmsvga3d_d3d10_update_subresource_live_range(
         if (!up_ok) {
             return false;
         }
-        vmsvga3d_dxvk_d3d11_surface_set_subresource_gpu_dirty(
-            surface->dxvk_surface, 0, surface->mip_count, false);
-        surface->d3d11_buffer_shadow_mob_stale = true;
-        surface->d3d11_buffer_shadow_mobid = mob->mobid;
+        return vmsvga3d_d3d10_finish_zero_shadow_upload(
+            s, surface, command, &layout, mob->mobid, xfer_bytes, t_mob0,
+            t_mob1, t_dxvk0, t_dxvk1);
+    }
 
-        s->perf.subres_calls++;
-        s->perf.subres_bytes += xfer_bytes;
-        s->perf.subres_mob_us += (uint64_t)(t_mob1 - t_mob0);
-        s->perf.subres_dxvk_us += (uint64_t)(t_dxvk1 - t_dxvk0);
-        (void)vmsvga3d_surface_changed_live(
-            s, command->sid, command->subResource, &layout.box);
-        return true;
+    if (can_zero_shadow && surface->format != SVGA3D_BUFFER &&
+        full_image_update && subresource_offset == 0 &&
+        layout.depth_count == 1 && layout.box_offset == 0 &&
+        layout.row_bytes == image->pitch &&
+        mob_layout.row_pitch == image->pitch &&
+        (uint64_t)layout.row_count * layout.row_bytes == image->plane_size &&
+        image->plane_size == image->data_size) {
+        uint64_t transfer_size =
+            (uint64_t)layout.row_count * layout.row_bytes;
+        const void *upload_src;
+        bool up_ok;
+
+        if (transfer_size > UINT32_MAX || transfer_size > image->data_size ||
+            subresource_offset > mob->gbo.size ||
+            transfer_size > mob->gbo.size - subresource_offset) {
+            return false;
+        }
+        xfer_bytes = transfer_size;
+        t_mob0 = g_get_monotonic_time();
+        upload_src = vmsvga3d_mob_direct_or_scratch(
+            s, mob, (uint32_t)subresource_offset, (uint32_t)transfer_size);
+        if (upload_src == NULL) {
+            return false;
+        }
+        t_mob1 = g_get_monotonic_time();
+
+        t_dxvk0 = g_get_monotonic_time();
+        up_ok = vmsvga3d_dxvk_d3d11_update_subresource(
+            s->dxvk, surface->dxvk_surface, 0, NULL, upload_src,
+            image->pitch, image->plane_size);
+        t_dxvk1 = g_get_monotonic_time();
+        if (!up_ok) {
+            return false;
+        }
+        if (image->data != NULL) {
+            g_free(image->data);
+            image->data = NULL;
+        }
+        return vmsvga3d_d3d10_finish_zero_shadow_upload(
+            s, surface, command, &layout, mob->mobid, xfer_bytes, t_mob0,
+            t_mob1, t_dxvk0, t_dxvk1);
+    }
+
+    if (can_zero_shadow && surface->format != SVGA3D_BUFFER &&
+        surface->format != SVGA3D_NV12 && !full_image_update &&
+        layout.depth_count == 1 && layout.row_count != 0 &&
+        layout.row_bytes != 0 && image->data == NULL) {
+        uint64_t tight_size =
+            (uint64_t)layout.row_count * layout.row_bytes;
+        const void *upload_src;
+        bool up_ok;
+
+        if (tight_size > UINT32_MAX || subresource_offset > mob->gbo.size) {
+            return false;
+        }
+        xfer_bytes = tight_size;
+        t_mob0 = g_get_monotonic_time();
+        if (layout.row_count == 1 || mob_layout.row_pitch == layout.row_bytes) {
+            if (tight_size > mob->gbo.size - subresource_offset) {
+                return false;
+            }
+            upload_src = vmsvga3d_mob_direct_or_scratch(
+                s, mob, (uint32_t)subresource_offset, (uint32_t)tight_size);
+            if (upload_src == NULL) {
+                return false;
+            }
+        } else {
+            uint64_t mob_span =
+                (uint64_t)(layout.row_count - 1u) * mob_layout.row_pitch +
+                layout.row_bytes;
+            uint8_t *scratch;
+            if (mob_span > mob->gbo.size - subresource_offset) {
+                return false;
+            }
+            scratch = vmsvga3d_upload_scratch(s->svga3d, (size_t)tight_size);
+            if (scratch == NULL ||
+                !vmsvga3d_mob_read_2d_strided(
+                    s, mob, subresource_offset, mob_layout.row_pitch, scratch,
+                    layout.row_bytes, layout.row_bytes, layout.row_count)) {
+                return false;
+            }
+            upload_src = scratch;
+        }
+        t_mob1 = g_get_monotonic_time();
+
+        native_box.left = layout.box.x;
+        native_box.top = layout.box.y;
+        native_box.front = layout.box.z;
+        native_box.right = layout.box.x + layout.box.w;
+        native_box.bottom = layout.box.y + layout.box.h;
+        native_box.back = layout.box.z + layout.box.d;
+
+        t_dxvk0 = g_get_monotonic_time();
+        up_ok = vmsvga3d_dxvk_d3d11_update_subresource(
+            s->dxvk, surface->dxvk_surface, 0, &native_box, upload_src,
+            layout.row_bytes, (uint32_t)tight_size);
+        t_dxvk1 = g_get_monotonic_time();
+        if (!up_ok) {
+            return false;
+        }
+        return vmsvga3d_d3d10_finish_zero_shadow_upload(
+            s, surface, command, &layout, SVGA3D_INVALID_ID, xfer_bytes,
+            t_mob0, t_mob1, t_dxvk0, t_dxvk1);
+    }
+
+    if (!vmsvga3d_surface_image_ensure_data(image)) {
+        return false;
     }
 
     t_mob0 = g_get_monotonic_time();
@@ -12484,35 +12701,36 @@ static bool vmsvga3d_d3d10_update_subresource_live_range(
             }
             xfer_bytes = y_bytes + uv_bytes;
         } else {
-            VMSVGA3DGBOCursor read_cursor = { 0 };
+            uint64_t mob_y = (uint64_t)mob_layout.subresource_offset +
+                             (uint64_t)layout.box.y * mob_layout.row_pitch +
+                             x_off;
+            uint64_t host_y = (uint64_t)layout.box.y * image->pitch + x_off;
+            uint64_t mob_uv = (uint64_t)mob_layout.subresource_offset +
+                              ((uint64_t)image->size.height + uv_y0) *
+                                  mob_layout.row_pitch +
+                              x_off;
+            uint64_t host_uv =
+                ((uint64_t)image->size.height + uv_y0) * image->pitch + x_off;
 
-            for (y = 0; y < y_rows; y++) {
-                uint64_t row_idx = (uint64_t)layout.box.y + y;
-                uint64_t offset = (uint64_t)mob_layout.subresource_offset +
-                                  row_idx * mob_layout.row_pitch + x_off;
-                uint64_t host_offset = row_idx * image->pitch + x_off;
-
-                if (offset > UINT32_MAX || host_offset > image->data_size ||
-                    row_w > image->data_size - host_offset ||
-                    !vmsvga3d_mob_read_cursor(s, mob, &read_cursor,
-                                              (uint32_t)offset,
-                                              image->data + host_offset,
-                                              row_w)) {
+            if (row_w != 0 && y_rows != 0) {
+                uint64_t y_span =
+                    (uint64_t)(y_rows - 1u) * image->pitch + row_w;
+                if (host_y > image->data_size ||
+                    y_span > image->data_size - host_y ||
+                    !vmsvga3d_mob_read_2d_strided(
+                        s, mob, mob_y, mob_layout.row_pitch,
+                        image->data + host_y, image->pitch, row_w, y_rows)) {
                     return false;
                 }
             }
-            for (y = 0; y < uv_rows; y++) {
-                uint64_t row_idx = (uint64_t)image->size.height + uv_y0 + y;
-                uint64_t offset = (uint64_t)mob_layout.subresource_offset +
-                                  row_idx * mob_layout.row_pitch + x_off;
-                uint64_t host_offset = row_idx * image->pitch + x_off;
-
-                if (offset > UINT32_MAX || host_offset > image->data_size ||
-                    row_w > image->data_size - host_offset ||
-                    !vmsvga3d_mob_read_cursor(s, mob, &read_cursor,
-                                              (uint32_t)offset,
-                                              image->data + host_offset,
-                                              row_w)) {
+            if (row_w != 0 && uv_rows != 0) {
+                uint64_t uv_span =
+                    (uint64_t)(uv_rows - 1u) * image->pitch + row_w;
+                if (host_uv > image->data_size ||
+                    uv_span > image->data_size - host_uv ||
+                    !vmsvga3d_mob_read_2d_strided(
+                        s, mob, mob_uv, mob_layout.row_pitch,
+                        image->data + host_uv, image->pitch, row_w, uv_rows)) {
                     return false;
                 }
             }
@@ -12780,7 +12998,8 @@ static bool vmsvga3d_d3d10_readback_image_live(
     }
 
     image = &surface->mips[subresource];
-    if (image->data == NULL || image->pitch == 0 || image->plane_size == 0 ||
+    if (!vmsvga3d_surface_image_ensure_data(image) ||
+        image->pitch == 0 || image->plane_size == 0 ||
         image->data_size == 0 || image->plane_size % image->pitch != 0 ||
         image->data_size % image->plane_size != 0) {
         return false;
@@ -12824,7 +13043,8 @@ static bool vmsvga3d_d3d10_readback_image_rect_live(
     }
 
     image = &surface->mips[subresource];
-    if (image->data == NULL || image->pitch == 0 || image->plane_size == 0 ||
+    if (!vmsvga3d_surface_image_ensure_data(image) ||
+        image->pitch == 0 || image->plane_size == 0 ||
         image->data_size == 0 || image->plane_size % image->pitch != 0 ||
         image->data_size % image->plane_size != 0 ||
         image->size.depth != 1 || rect->x >= image->size.width ||
@@ -13310,7 +13530,8 @@ static bool vmsvga3d_d3d10_readback_subresource_live(
     }
 
     image = &surface->mips[command->subResource];
-    if (image->data == NULL || image->pitch == 0 || image->plane_size == 0 ||
+    if (!vmsvga3d_surface_image_ensure_data(image) ||
+        image->pitch == 0 || image->plane_size == 0 ||
         image->data_size == 0 || image->plane_size % image->pitch != 0 ||
         image->data_size % image->plane_size != 0 ||
         !vmsvga3d_d3d10_mob_subresource_layout_live(
@@ -13414,17 +13635,60 @@ static bool vmsvga3d_d3d10_buffer_copy_live(
     source_image = &source->mips[0];
     destination_image = &destination->mips[0];
 
-    if (source_image->data == NULL || destination_image->data == NULL ||
-        source_image->pitch == 0 || destination_image->pitch == 0 ||
-        destination_image->plane_size == 0 ||
-        !vmsvga3d_d3d10_readback_image_live(s, source, 0)) {
+    if (source_image->pitch == 0 || destination_image->pitch == 0 ||
+        destination_image->plane_size == 0) {
+        return false;
+    }
+
+    if (source->format == SVGA3D_BUFFER &&
+        source_image->size.height == 1 && source_image->size.depth == 1 &&
+        destination->format == SVGA3D_BUFFER &&
+        destination_image->size.height == 1 &&
+        destination_image->size.depth == 1 &&
+        command->srcX < source_image->pitch &&
+        command->width <= source_image->pitch - command->srcX &&
+        command->destX < destination_image->pitch &&
+        command->width <= destination_image->pitch - command->destX &&
+        vmsvga3d_d3d10_buffer_materialize_live(s, command->src) &&
+        vmsvga3d_d3d10_buffer_materialize_live(s, command->dest) &&
+        vmsvga3d_dxvk_d3d11_surface_resident(source->dxvk_surface) &&
+        vmsvga3d_dxvk_d3d11_surface_resident(destination->dxvk_surface)) {
+        if (command->width > 0) {
+            VMSVGA3DD3D10Box src_box = {
+                .left = command->srcX,
+                .top = 0,
+                .front = 0,
+                .right = command->srcX + command->width,
+                .bottom = 1,
+                .back = 1,
+            };
+
+            if (!vmsvga3d_dxvk_d3d11_copy_subresource_region(
+                    s->dxvk, destination->dxvk_surface, 0, command->destX, 0,
+                    0, source->dxvk_surface, 0, &src_box)) {
+                return false;
+            }
+            destination->d3d11_buffer_shadow_mob_stale = false;
+            destination->d3d11_buffer_shadow_mobid = SVGA3D_INVALID_ID;
+            destination->d3d11_host_shadow_ahead_of_mob = false;
+            destination->d3d11_indirect_args_shadow_authoritative = false;
+            (void)vmsvga3d_d3d10_surface_changed_full_live(
+                s, command->dest, 0);
+        }
+        return true;
+    }
+
+    if (!vmsvga3d_surface_image_ensure_data(source_image) ||
+        !vmsvga3d_surface_image_ensure_data(destination_image) ||
+        !vmsvga3d_surface_readback_to_shadow(s, source, source_image, 0)) {
         return false;
     }
 
     if ((destination->d3d11_buffer_shadow_mob_stale ||
          vmsvga3d_dxvk_d3d11_surface_subresource_gpu_dirty(
              destination->dxvk_surface, 0)) &&
-        !vmsvga3d_d3d10_readback_image_live(s, destination, 0)) {
+        !vmsvga3d_surface_readback_to_shadow(
+            s, destination, destination_image, 0)) {
         return false;
     }
 
@@ -13506,12 +13770,14 @@ static bool vmsvga3d_d3d10_transfer_from_buffer_live(
     destination_image = &destination->mips[command->destSubResource];
 
     /* Current VirtualBox explicitly rejects a non-buffer source here. */
-    if (source->format != SVGA3D_BUFFER || source_image->data == NULL ||
+    if (source->format != SVGA3D_BUFFER ||
         source_image->size.height != 1 || source_image->size.depth != 1 ||
-        source_image->data_size == 0 || destination_image->data == NULL ||
+        source_image->data_size == 0 ||
+        !vmsvga3d_surface_image_ensure_data(source_image) ||
+        !vmsvga3d_surface_image_ensure_data(destination_image) ||
         !vmsvga3d_d3d10_update_box_live(
             destination, destination_image, &command->destBox, &layout) ||
-        !vmsvga3d_d3d10_readback_image_live(s, source, 0)) {
+        !vmsvga3d_surface_readback_to_shadow(s, source, source_image, 0)) {
         return false;
     }
 
@@ -17183,7 +17449,8 @@ static bool vmsvga3d_d3d10_constant_buffer_offset_live(
                 surface->mips != NULL) {
                 surface_available = true;
                 surface_bytes = surface->mips[0].data_size;
-                has_surface_data = surface->mips[0].data != NULL;
+                has_surface_data = vmsvga3d_surface_image_ensure_data(
+                    &surface->mips[0]);
             }
         }
 
@@ -17225,7 +17492,8 @@ static bool vmsvga3d_d3d10_constant_buffer_offset_live(
                 surface->mips != NULL) {
                 surface_available = true;
                 surface_bytes = surface->mips[0].data_size;
-                has_surface_data = surface->mips[0].data != NULL;
+                has_surface_data = vmsvga3d_surface_image_ensure_data(
+                    &surface->mips[0]);
             }
         }
 
@@ -17578,7 +17846,8 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
                   surface->mips != NULL) {
                   surface_available = true;
                   surface_bytes = surface->mips[0].data_size;
-                  has_surface_data = surface->mips[0].data != NULL;
+                  has_surface_data = vmsvga3d_surface_image_ensure_data(
+                      &surface->mips[0]);
               }
           }
 
@@ -18375,6 +18644,9 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
               }
           }
 
+          if (s->svga3d != NULL) {
+              s->svga3d->resource_generation++;
+          }
           return vmsvga3d_d3d10_srv_define_entry(&command, entry) !=
                  VMSVGA3D_D3D10_LEVEL_INVALID;
       }
@@ -18415,6 +18687,9 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
               }
           }
 
+          if (s->svga3d != NULL) {
+              s->svga3d->resource_generation++;
+          }
           return true;
       }
 
@@ -18438,6 +18713,9 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
           /* Match VirtualBox: redefining an RTV only rewrites the COTable
            * entry.  An already materialized native view is intentionally
            * left untouched and a currently bound RTV is not dirtied. */
+          if (s->svga3d != NULL) {
+              s->svga3d->resource_generation++;
+          }
           return vmsvga3d_d3d10_rtv_define_entry(&command, entry) !=
                  VMSVGA3D_D3D10_LEVEL_INVALID;
       }
@@ -18456,6 +18734,9 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
           entry = vmsvga3d_dx_cotable_entry_ptr(
               s, cid, SVGA_COTABLE_RTVIEW, command.renderTargetViewId);
 
+          if (s->svga3d != NULL) {
+              s->svga3d->resource_generation++;
+          }
           return entry != NULL &&
                  vmsvga3d_d3d10_rtv_destroy_entry(entry) !=
                      VMSVGA3D_D3D10_LEVEL_INVALID &&
@@ -18508,6 +18789,9 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
                   s->dxvk, cid, command_v2.depthStencilViewId)) {
               return false;
           }
+          if (s->svga3d != NULL) {
+              s->svga3d->resource_generation++;
+          }
           return vmsvga3d_d3d10_dsv_define_entry(&command_v2, entry) !=
                  VMSVGA3D_D3D10_LEVEL_INVALID;
       }
@@ -18537,6 +18821,9 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
                   s->dxvk, cid, command.depthStencilViewId)) {
               return false;
           }
+          if (s->svga3d != NULL) {
+              s->svga3d->resource_generation++;
+          }
           return vmsvga3d_d3d10_dsv_define_entry(&command, entry) !=
                  VMSVGA3D_D3D10_LEVEL_INVALID;
       }
@@ -18554,6 +18841,9 @@ static bool vmsvga3d_d3d10_command(struct vmsvga_state_s *s,
           entry = vmsvga3d_dx_cotable_entry_ptr(
               s, cid, SVGA_COTABLE_DSVIEW, command.depthStencilViewId);
 
+          if (s->svga3d != NULL) {
+              s->svga3d->resource_generation++;
+          }
           return entry != NULL &&
                  vmsvga3d_d3d10_dsv_destroy_entry(entry) !=
                      VMSVGA3D_D3D10_LEVEL_INVALID &&
