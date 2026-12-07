@@ -6495,16 +6495,6 @@ static inline u32 crc32c64(u64 v) {
 // A lookup ends at an empty slot, in the stub and in the monitor, so a table must always have some. It is only a cache of the block map: when it fills, start again.
 static u32 hash_slots_used[MAX_VIEWS];
 
-// Only the translator publishes keys. A zero count means there are no live keys or tombstones.
-static void hash_clear_parked(void) {
-    for (int view = 0; view < MAX_VIEWS; view++) {
-        if (hash_slots_used[view] == 0)
-            continue;
-        memset(hash_table(view), 0, HASH_BYTES);
-        hash_slots_used[view] = 0;
-    }
-}
-
 // Keys only: another vCPU may be reading a slot, and a key it has seen stays good with the address beside it, if only for a block that may be dead by now, which is safe to enter.
 static void hash_empty(int view) {
     u64 *t = hash_table(view);
@@ -7010,16 +7000,6 @@ static void clear_code(u32 *from, u32 *to) {
     sys_icache_invalidate(from, (size_t)((u8 *)to - (u8 *)from));
 }
 
-// The linear cursor skips the Tier-2 island once it reaches it. When it
-// has already passed the island, one clear also covers the Tier-2 code.
-static void clear_linear_code(int part) {
-    u32 *start = cc_base + part * CC_PART2_WORD;
-    u32 *t2_start = start + CC_T2_OFF / sizeof(u32);
-    clear_code(start, cc_cursor[part]);
-    if (cc_cursor[part] < cc_t2_cursor[part])
-        clear_code(t2_start, cc_t2_cursor[part]);
-}
-
 void tr_flush_parked(bool everything) {
     __atomic_fetch_add(&tr_flush_gen, 1ULL, __ATOMIC_RELEASE);
     bool ring_evict = p0_ring_enabled && p0_ring_need_evict;
@@ -7054,8 +7034,10 @@ void tr_flush_parked(bool everything) {
         memset(view_head, 0, sizeof view_head);
         memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
         memset(dead_slots, 0, DEAD_SLOTS * sizeof(u32));
-        hash_clear_parked();
+        for (int v = 0; v <= view_high; v++)
+            memset(hash_table(v), 0, HASH_BYTES);
         memset(cfg.priv + OFF_FEX_L1, 0, MAX_VCPUS * FEX_L1_BYTES);
+        memset(hash_slots_used, 0, sizeof hash_slots_used);
         membership_clear_all();
 
         if (reset_t2_p0) {
@@ -7100,7 +7082,8 @@ void tr_flush_parked(bool everything) {
         pic_reset_p0_slot(victim);
 
         if (reset_p1) {
-            clear_linear_code(1);
+            clear_code(cc_base + CC_PART2_WORD, cc_cursor[1]);
+            clear_code(cc_base + CC_T2_WORD1, cc_t2_cursor[1]);
             cc_cursor[1] = cc_base + CC_PART2_WORD;
             hblock_count[1] = 0;
             pc_map_used[1] = (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap);
@@ -7190,22 +7173,25 @@ void tr_flush_parked(bool everything) {
     memset(view_head, 0, sizeof view_head);
     memset(block_map, 0, MAP_SIZE * sizeof(MapEntry));
     flush_dead_slots(everything);
-    hash_clear_parked();
+    for (int v = 0; v <= view_high; v++)
+        memset(hash_table(v), 0, HASH_BYTES);
     memset(cfg.priv + OFF_FEX_L1, 0, MAX_VCPUS * FEX_L1_BYTES);
+    memset(hash_slots_used, 0, sizeof hash_slots_used);
     membership_clear_all(); // Both full and private-part flushes empty ALL view hashes before any block index is reused.
     // Return the reused span to zeros (UDF). A core may prefetch past the
     // cursor before the next translation lands there, and with old code left
     // in place that stale fetch would run silently. A zero traps, and the
     // monitor retries it once after synchronizing.
-    clear_linear_code(1);
+    clear_code(cc_base + CC_PART2_WORD, cc_cursor[1]);
+    clear_code(cc_base + CC_T2_WORD1, cc_t2_cursor[1]);
     if (everything) {
         if (p0_ring_enabled) {
             for (u32 s = 0; s < P0_SLOTS; s++)
                 clear_code(cc_base + engine_p0_slot_word_base(s), p0_cc_cursor[s]);
-            clear_code(cc_base + CC_T2_WORD0, cc_t2_cursor[0]);
         } else {
-            clear_linear_code(0);
+            clear_code(cc_base, cc_cursor[0]);
         }
+        clear_code(cc_base + CC_T2_WORD0, cc_t2_cursor[0]);
     }
     cc_cursor[1] = cc_base + CC_PART2_WORD;
     hblock_count[1] = 0;
