@@ -328,26 +328,34 @@ public final class Engine {
             return
         }
         gate.flushing = true
+        let started = DispatchTime.now().uptimeNanoseconds
         while gate.inside > 1 {
             for engine in gate.engines where engine !== self { engine.requestBoundary() }
             gate.condition.wait(until: Date(timeIntervalSinceNow: 0.001))
         }
+        let parked = DispatchTime.now().uptimeNanoseconds
         gate.condition.unlock()
         translatorLock.lock()
-        if tr_needs_flush() {
-            tr_flush_parked(false)
-        } else if forceAll {
-            tr_flush_parked(true)
-        } else if forcePrivate {
-            tr_flush_parked(false)
+        let needsFlush = tr_needs_flush()
+        let didFlush = needsFlush || forceAll || forcePrivate
+        if didFlush {
+            tr_flush_parked(!needsFlush && forceAll)
         }
         for engine in gate.engines { engine.ctx.pointee.tr_flushed = 1 }
         translatorLock.unlock()
         gate.condition.lock()
         gate.flushGeneration &+= 1
         gate.flushing = false
+        let released = DispatchTime.now().uptimeNanoseconds
+        let releaseTime = didFlush ? Date() : nil
         gate.condition.broadcast()
         gate.condition.unlock()
+        if let releaseTime {
+            let unixMillis = Int64(releaseTime.timeIntervalSince1970 * 1000)
+            let parkMicros = (parked - started) / 1000
+            let totalMicros = (released - started) / 1000
+            fputs("[hvdbt-flush-timing] end_unix_ms=\(unixMillis) park_us=\(parkMicros) total_us=\(totalMicros)\n", stderr)
+        }
     }
 
     private func reloadBackendWithOthersOut(_ path: String) {
