@@ -1862,6 +1862,10 @@ static VIMStageManifest * _Nullable VIMBuildStageManifestFromURLs(NSArray<NSURL 
     static char hostHzBuf[16];
     static char maxHzBuf[16];
 
+    /* Windows 7 WDDM 1.1 compatibility. */
+    if (strcmp(key, "guestinfo.svga.wddm.enableFakeGDIHW") == 0) {
+        return "TRUE";
+    }
     if (strcmp(key, "guestinfo.svga.wddm.buildType") == 0) {
         return "release";
     }
