@@ -10,9 +10,10 @@ xcrun clang -fobjc-arc -fmodules -Wno-incomplete-implementation \
   -I "$source_dir/VirtualIntelMac" \
   "$source_dir/tools/ui-previews.m" \
   "$source_dir/VirtualIntelMac/AppDelegate.m" \
-  "$source_dir/VirtualIntelMac/VIMUpdateChecker.m" \
   "$source_dir/VirtualIntelMac/VIMLibraryViewController.m" \
   "$source_dir/VirtualIntelMac/VIMMachineSettings.m" \
+  "$source_dir/VirtualIntelMac/VIMPerformanceMonitorController.m" \
+  "$source_dir/VirtualIntelMac/VIMGuestDiskScanner.c" \
   "$source_dir/VirtualIntelMac/VIMConfigurationTabs.m" \
   "$source_dir/VirtualIntelMac/VIMDiskMaintenance.m" \
   "$source_dir/VirtualIntelMac/VIMSettingsIcon.m" \
@@ -29,6 +30,7 @@ xcrun clang -fobjc-arc -fmodules -Wno-incomplete-implementation \
   "$source_dir/VirtualIntelMac/VIMAlerts.m" \
   "$source_dir/VirtualIntelMac/VIMMenuController.m" \
   "$source_dir/VirtualIntelMac/VIMSession.m" \
+  "$source_dir/VirtualIntelMac/VIMDebugServer.m" \
   "$source_dir/VirtualIntelMac/VIMPlayButton.m" \
   "$source_dir/VirtualIntelMac/VIMMetalView.m" \
   "$source_dir/VirtualIntelMac/VIMDisplayConnection.m" \
@@ -38,6 +40,6 @@ xcrun clang -fobjc-arc -fmodules -Wno-incomplete-implementation \
   "$source_dir/VirtualIntelMac/VIMGuestInstallation.m" \
   "$source_dir/VirtualIntelMac/VIMGuestProgress.m" \
   -framework Cocoa -framework AVFoundation -framework UniformTypeIdentifiers \
-  -framework Metal -framework QuartzCore -o "$source_dir/Build/ui-previews"
+  -framework Metal -framework QuartzCore -lz -o "$source_dir/Build/ui-previews"
 "$source_dir/Build/ui-previews" "$source_dir" "$source_dir/Build/UIReview"
 echo "UI previews: $source_dir/Build/UIReview"

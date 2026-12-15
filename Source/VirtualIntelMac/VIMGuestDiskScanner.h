@@ -1,0 +1,93 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    char *name;       // e.g. "7z.exe"
+    char *directory;  // e.g. "C:\\Program Files\\7-Zip"
+    uint64_t size;    // file data size in bytes (from $FILE_NAME or $DATA)
+    bool is_system;   // true if under \Windows\ or \$Recycle.Bin\ etc.
+} VIMGuestExeEntry;
+
+typedef struct {
+    VIMGuestExeEntry *items;
+    size_t count;
+    size_t capacity;
+    uint32_t ntfs_partitions_scanned;
+    uint64_t mft_records_scanned;
+    char error[256];
+} VIMGuestExeList;
+
+/// Scans a raw or qcow2 virtual disk image strictly read-only (O_RDONLY, no mount, no lock)
+/// across MBR and GPT NTFS partitions, enumerating .exe files from $MFT.
+/// Returns true on success (even if 0 .exe files were found); false on open/format error (see out->error).
+bool vim_scan_guest_disk_exes(const char *disk_path,
+                              const char *format_hint, /* "raw", "qcow2", or NULL for auto */
+                              VIMGuestExeList *out);
+
+void vim_free_guest_exe_list(VIMGuestExeList *list);
+
+#define VIM_HVPRIO_MAGIC   "HVPRIO01"
+#define VIM_HVPRIO_VERSION 1U
+
+/// Strictly read-only PE executable code-page XXH64 hash extractor (RAW + QCOW2, MBR + GPT NTFS).
+/// Matches each .exe or explicit .dll target in exeNames[0..exeCount-1] (case-insensitive basename, or path
+/// suffix if '/' or '\' present), automatically expands every matched .exe's companion .dll closure (same dir +
+/// 1-level child dirs for non-system directories) and 1-hop PE32/PE32+ Import + Delay-Load Import DLLs (resolved
+/// locally and against arch-matched \Windows\System32 or \Windows\SysWOW64 with API-Set mapping), reconstructs
+/// every 4096-byte virtual page of executable sections as Windows maps them, computes the exact HVDBT
+/// aot_hash_page() XXH64, deduplicates (keeping max tier), and atomically writes an HVPRIO01 sidecar file to
+/// outBinPath. outMatchedExes reports total matched PE modules (matched targets + companion/imported DLLs).
+/// Returns 0 on success, -1 on open/format/IO error.
+int VIMGuestDiskExtractPriorityPageHashes(const char *diskPath,
+                                          const char *const *exeNames,
+                                          const uint8_t *tiers,
+                                          size_t exeCount,
+                                          const char *outBinPath,
+                                          size_t *outMatchedExes,
+                                          size_t *outHashedPages);
+
+#define VIM_GUEST_DISK_PE_EXTRACT_DECLARED 1
+
+typedef struct {
+    char *guest_path;     // e.g. "C:\\Program Files\\7-Zip\\7z.dll"
+    char *local_path;     // extracted host path inside outDir
+    uint8_t tier;         // 1 = High, 2 = Max
+    bool is_dll;          // true for DLL, false for EXE
+    bool is_pe64;         // true for PE32+ (x86-64), false for PE32 (x86-32 / WOW64)
+    uint64_t size;        // extracted file size in bytes
+} VIMGuestExtractedPE;
+
+typedef struct {
+    VIMGuestExtractedPE *items;
+    size_t count;
+    size_t capacity;
+    uint64_t total_bytes;
+    char error[256];
+} VIMGuestExtractedPEList;
+
+/// Strictly read-only (O_RDONLY) extractor of matched priority .exe/.dll binaries and their companion/imported
+/// .dll closure from RAW/QCOW2 NTFS disk images into a host staging directory (e.g. for offline Tier-3 LLVM
+/// optimization). Extracts matched targets and non-system companion DLLs first, then imported system DLLs,
+/// enforcing maxTotalBytes (default 512 MiB when 0) and maxSingleFileBytes (default 256 MiB when 0).
+/// Returns 0 on success, -1 on invalid args or open/format/IO error (details in outList->error).
+int VIMGuestDiskExtractPriorityPEFiles(const char *diskPath,
+                                       const char *const *exeNames,
+                                       const uint8_t *tiers,
+                                       size_t exeCount,
+                                       const char *outDir,
+                                       uint64_t maxTotalBytes,
+                                       uint64_t maxSingleFileBytes,
+                                       VIMGuestExtractedPEList *outList);
+
+void VIMGuestFreeExtractedPEList(VIMGuestExtractedPEList *list);
+
+#ifdef __cplusplus
+}
+#endif

@@ -243,6 +243,18 @@ public func engine_set_platform_msrs(_ h: OpaquePointer, _ apicBaseMsr: UInt64, 
     c.pointee.msr_core_thread_count = coreThreadCount
 }
 
+@_cdecl("engine_set_spec_msrs")
+public func engine_set_spec_msrs(_ h: OpaquePointer, _ archCapabilities: UInt64, _ specCtrl: UInt64) {
+    let c = handle(h).engine.ctx
+    c.pointee.msr_arch_capabilities = archCapabilities
+    c.pointee.msr_spec_ctrl = specCtrl
+}
+
+@_cdecl("engine_get_spec_ctrl")
+public func engine_get_spec_ctrl(_ h: OpaquePointer) -> UInt64 {
+    return handle(h).engine.ctx.pointee.msr_spec_ctrl
+}
+
 @_cdecl("engine_hpet_fast_ptrs")
 public func engine_hpet_fast_ptrs(
     _ h: OpaquePointer,
@@ -258,6 +270,23 @@ public func engine_hpet_fast_ptrs(
     offsetNsOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_offset_ns)!).assumingMemoryBound(to: Int64.self)
     expireNsOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_expire_ns)!).assumingMemoryBound(to: UInt64.self)
     floorTickOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.hpet_fast_floor_tick)!).assumingMemoryBound(to: UInt64.self)
+}
+
+@_cdecl("engine_pmtmr_fast_ptrs")
+public func engine_pmtmr_fast_ptrs(
+    _ h: OpaquePointer,
+    _ seqOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ portOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt32>?>,
+    _ offsetNsOut: UnsafeMutablePointer<UnsafeMutablePointer<Int64>?>,
+    _ expireNsOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt64>?>,
+    _ floorTickOut: UnsafeMutablePointer<UnsafeMutablePointer<UInt64>?>
+) {
+    let raw = UnsafeMutableRawPointer(handle(h).engine.firstContext)
+    seqOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_seq)!).assumingMemoryBound(to: UInt32.self)
+    portOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_port)!).assumingMemoryBound(to: UInt32.self)
+    offsetNsOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_offset_ns)!).assumingMemoryBound(to: Int64.self)
+    expireNsOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_expire_ns)!).assumingMemoryBound(to: UInt64.self)
+    floorTickOut.pointee = (raw + MemoryLayout<EngineCtx>.offset(of: \.pmtmr_fast_floor_tick)!).assumingMemoryBound(to: UInt64.self)
 }
 
 @_cdecl("engine_set_tsc")
@@ -404,6 +433,7 @@ extension Engine {
         s.sysenter_cs = c.pointee.sysenter_cs
         s.sysenter_esp = c.pointee.sysenter_esp
         s.sysenter_eip = c.pointee.sysenter_eip
+        s.dr = c.pointee.dr
         return s
     }
 
@@ -421,6 +451,9 @@ extension Engine {
         c.pointee.cr2 = s.cr2
         c.pointee.cr3 = s.cr3
         c.pointee.cr4 = s.cr4
+        if ((c.pointee.efer ^ s.efer) & (1 << 10)) != 0 {
+            c.pointee.cpuid0_cached = 0
+        }
         c.pointee.efer = s.efer
         c.pointee.star = s.star
         c.pointee.lstar = s.lstar
@@ -466,6 +499,7 @@ extension Engine {
         c.pointee.fds = s.fds
         c.pointee.fip = s.fip
         c.pointee.fdp = s.fdp
+        c.pointee.dr = s.dr
         c.pointee.req_r.0 = s.rip
     }
 

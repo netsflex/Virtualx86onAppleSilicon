@@ -1,5 +1,6 @@
 #import "VIMLocalization.h"
 #import "VIMGuestFamilies.h"
+#import "VIMCPUBackend.h"
 #import "VIMMachine.h"
 #import "VIMToolPropertyList.h"
 #import "VIMImageSlots.h"
@@ -85,6 +86,7 @@ static NSURL *NewPackageURL(NSURL *library, NSString *name) {
 }
 static BOOL SettingsValid(NSDictionary *c) {
     if(c[@"CPUBackend"]&&![@[@"hybrid",@"tcg"] containsObject:c[@"CPUBackend"]])return NO;
+    if(c[@"X87Mode"]&&![@[@"accurate",@"balanced",@"fast"] containsObject:c[@"X87Mode"]])return NO;
     if(c[@"MouseRegionAccommodation"]&&![@[@"automatic",@"on",@"off"] containsObject:c[@"MouseRegionAccommodation"]])return NO;
     if(c[@"InputReleaseShortcut"]&&![@[@"command-option",@"control-option"] containsObject:c[@"InputReleaseShortcut"]])return NO;
     if(c[@"NetworkMode"]&&![@[@"shared",@"host",@"bridged"] containsObject:c[@"NetworkMode"]])return NO;
@@ -92,8 +94,9 @@ static BOOL SettingsValid(NSDictionary *c) {
     for(NSString *key in @[@"CPUCount",@"MemoryMiB",@"SSHPort",@"FileSharingPort"])
         if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || [c[key] doubleValue] != [c[key] integerValue]))return NO;
     NSInteger cpu=[c[@"CPUCount"] integerValue], memory=[c[@"MemoryMiB"] integerValue];
-    if(cpu<1||cpu>64||memory<1024||memory>1048576)return NO;
-    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled"])
+    NSInteger minMemory=VIMIsXPWindowsGuest(c[@"Guest"])?512:1024;
+    if(cpu<1||cpu>64||memory<minMemory||memory>1048576)return NO;
+    for(NSString *key in @[@"SSHEnabled",@"FileSharingEnabled",@"AudioEnabled",@"RetinaEnabled",@"NetworkConnected",@"ClipboardEnabled",@"PassthroughOpenGLEnabled",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DiskExternal",@"Win11AutoUnattend",@"PassPowerStatus",@"AutoTier3AOTOnIdleAC",@"autoTier3AOTOnIdleAC"])
         if(c[key] && (![c[key] isKindOfClass:NSNumber.class] || ([c[key] doubleValue]!=0 && [c[key] doubleValue]!=1)))return NO;
     for(NSString *key in @[@"SSHPort",@"FileSharingPort"])
         if(c[key] && ([c[key] integerValue]<1024||[c[key] integerValue]>65535))return NO;
@@ -108,9 +111,43 @@ static BOOL SettingsValid(NSDictionary *c) {
         for(id path in c[@"AdditionalMedia"])
             if(![path isKindOfClass:NSString.class]||([path length]&&![path isAbsolutePath]))return NO;
     }
+    if(c[@"SharedFolders"]) {
+        if(![c[@"SharedFolders"] isKindOfClass:NSArray.class])return NO;
+        for(id item in c[@"SharedFolders"]) {
+            if(![item isKindOfClass:NSDictionary.class])return NO;
+            NSString *sfName=item[@"Name"],*sfPath=item[@"Path"];
+            if(![sfName isKindOfClass:NSString.class]||!sfName.length||sfName.length>255||
+               [sfName isEqual:@"."]||[sfName isEqual:@".."]||
+               [sfName rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:\0"]].location!=NSNotFound)return NO;
+            if(![sfPath isKindOfClass:NSString.class]||!sfPath.isAbsolutePath)return NO;
+            if(item[@"ReadOnly"]&&(![item[@"ReadOnly"] isKindOfClass:NSNumber.class]||
+               ([item[@"ReadOnly"] doubleValue]!=0&&[item[@"ReadOnly"] doubleValue]!=1)))return NO;
+        }
+    }
+    if(c[@"PriorityExecutables"]) {
+        if(![c[@"PriorityExecutables"] isKindOfClass:NSArray.class]||[c[@"PriorityExecutables"] count]>128)return NO;
+        NSCharacterSet *badChars=[NSCharacterSet characterSetWithCharactersInString:@"/\\,;\n\r\t\0"];
+        for(id item in c[@"PriorityExecutables"]) {
+            if(![item isKindOfClass:NSDictionary.class])return NO;
+            NSString *exeName=item[@"Name"];
+            if(![exeName isKindOfClass:NSString.class]||!exeName.length||exeName.length>128||
+               [exeName rangeOfCharacterFromSet:badChars].location!=NSNotFound)return NO;
+            if(item[@"Enabled"]&&(![item[@"Enabled"] isKindOfClass:NSNumber.class]||
+               ([item[@"Enabled"] doubleValue]!=0&&[item[@"Enabled"] doubleValue]!=1)))return NO;
+            if(item[@"Level"]&&(![item[@"Level"] isKindOfClass:NSString.class]||
+               ![@[@"max",@"high"] containsObject:item[@"Level"]]))return NO;
+        }
+    }
     if(c[@"MACAddress"]&&(![c[@"MACAddress"] isKindOfClass:NSString.class]||([c[@"MACAddress"] length]&&!VIMNetworkMACAddressIsValid(c[@"MACAddress"]))))return NO;
     if(c[@"DisplayMode"]&&![@[@"retina",@"scaled",@"space"] containsObject:c[@"DisplayMode"]])return NO;
     if(c[@"DisplayScalingFilter"]&&![@[@"linear",@"nearest"] containsObject:c[@"DisplayScalingFilter"]])return NO;
+    if(c[@"DisplayRefreshRate"]&&![@[@"auto",@"60",@"75",@"90",@"120",@"144"] containsObject:c[@"DisplayRefreshRate"]])return NO;
+    if(c[@"DiskFormat"]&&![@[@"raw",@"qcow2"] containsObject:c[@"DiskFormat"]])return NO;
+    if(c[@"DiskBus"]&&![@[@"virtio",@"virtio-blk",@"ahci",@"ide"] containsObject:c[@"DiskBus"]])return NO;
+    if(c[@"NetworkAdapter"]&&![@[@"e1000",@"e1000e",@"virtio-net-pci",@"rtl8139"] containsObject:c[@"NetworkAdapter"]])return NO;
+    if(c[@"WindowsGPU"]&&![@[@"vmware-svga",@"svga",@"qxl",@"vga"] containsObject:c[@"WindowsGPU"]])return NO;
+    if(c[@"FirmwareSource"]&&![@[@"application",@"package",@"seabios",@"ovmf",@"uefi"] containsObject:c[@"FirmwareSource"]])return NO;
+    if(c[@"UEFIFirmware"]&&(![c[@"UEFIFirmware"] isKindOfClass:NSString.class]||([c[@"UEFIFirmware"] length]&&[c[@"UEFIFirmware"] length]>1024)))return NO;
     for(NSString *key in @[@"AudioOutputDevice",@"AudioInputDevice"])
         if(c[key]&&(![c[key] isKindOfClass:NSString.class]||[c[key] length]>1024))return NO;
     return YES;
@@ -119,7 +156,7 @@ static NSSet *BaseEditableSettingKeys(void) {
     static NSSet *keys;static dispatch_once_t once;dispatch_once(&once,^{keys=[NSSet setWithArray:@[@"CPUCount",@"MemoryMiB",@"SSHEnabled",@"SSHPort",@"FileSharingEnabled",@"FileSharingPort",@"AudioEnabled",@"Description",@"RetinaEnabled",@"OpticalMedia",@"NetworkConnected",@"MACAddress",@"DisplayMode",@"AudioOutputDevice",@"AudioInputDevice",@"ClipboardEnabled"]];});return keys;
 }
 static NSSet *EditableSettingKeys(void) {
-    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"DisplayScalingFilter",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"MouseRegionAccommodation",@"InputReleaseShortcut"]];return keys;
+    NSMutableSet *keys=[BaseEditableSettingKeys() mutableCopy];[keys addObjectsFromArray:@[@"NetworkMode",@"BridgeInterface",@"NetworkAdapter",@"DisplayScalingFilter",@"DynamicResolutionEnabled",@"AutoDisplayScalingEnabled",@"DisplayRefreshRate",@"AdditionalMedia",@"PassthroughOpenGLEnabled",@"CPUBackend",@"X87Mode",@"MouseRegionAccommodation",@"InputReleaseShortcut",@"SharedFolders",@"SharedFoldersEnabled",@"ClipboardSyncEnabled",@"AutoFitEnabled",@"WindowsGPU",@"DiskBus",@"Win11AutoUnattend",@"PassPowerStatus",@"PriorityExecutables",@"AutoTier3AOTOnIdleAC",@"autoTier3AOTOnIdleAC"]];return keys;
 }
 static int ConfigurationLock(NSURL *package,NSError **error) {
     NSURL *lock=[package URLByAppendingPathComponent:@"State/Configuration.lock"];
@@ -252,10 +289,16 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     return [[NSUUID alloc] initWithUUIDString:stem]&&self.configuration[@"Name"]?self.configuration[@"Name"]:stem;
 }
 - (NSString *)guest { return self.configuration[@"Guest"]; }
+- (BOOL)windowsGuest { return VIMIsWindowsGuest(self.guest); }
 - (BOOL)preMetalGuest {return VIMGuestUsesOpenGLDesktop(self.guest);}
 - (BOOL)passthroughOpenGLEnabled {
     id choice=self.configuration[@"PassthroughOpenGLEnabled"]?:self.configuration[@"LegacyDirectGLBridge"];
     return choice?[choice boolValue]:[self.guest isEqual:@"mojave"];
+}
+- (BOOL)autoTier3AOTOnIdleAC {
+    NSDictionary *cfg=self.editableConfiguration?:self.configuration;
+    id choice=cfg[@"AutoTier3AOTOnIdleAC"]?:cfg[@"autoTier3AOTOnIdleAC"];
+    return choice?[choice boolValue]:YES;
 }
 - (BOOL)openGLResearchGuest { return self.preMetalGuest&&OpenGLResearchEnabled(); }
 - (uint64_t)diskCapacityBytes {
@@ -266,14 +309,17 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
         capacity=(uint64_t)(recorded.doubleValue*(1ULL<<30));
     NSString *path=self.configuration[@"Disk"];
     if(!capacity&&[path isKindOfClass:NSString.class]&&path.length) {
-        int fd=open([self.URL URLByAppendingPathComponent:path].fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        NSURL *diskURL=([self.configuration[@"DiskExternal"] isEqual:@YES]&&path.isAbsolutePath)?
+            [NSURL fileURLWithPath:path]:[self.URL URLByAppendingPathComponent:path];
+        int fd=open(diskURL.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
         struct stat info;unsigned char header[32];
         if(fd>=0) {
-            // QCOW2 v2/v3: big-endian virtual size at bytes 24–31. Never read
-            // disk contents, traverse snapshots, or launch a tool to paint a row.
+            // QCOW2 v2/v3: big-endian virtual size at bytes 24–31, otherwise raw file size.
             if(!fstat(fd,&info)&&S_ISREG(info.st_mode)&&pread(fd,header,sizeof(header),0)==sizeof(header)&&
                !memcmp(header,"QFI\xfb",4)&&header[4]==0&&header[5]==0&&header[6]==0&&(header[7]==2||header[7]==3)) {
                 uint64_t size;memcpy(&size,header+24,sizeof(size));capacity=CFSwapInt64BigToHost(size);
+            } else if(S_ISREG(info.st_mode)&&info.st_size>0) {
+                capacity=(uint64_t)info.st_size;
             }
             close(fd);
         }
@@ -304,13 +350,17 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
         (c[@"Name"]&&!NameValid(c[@"Name"])) ||
         !Supported(c[@"Guest"]) || ![c[@"CPUCount"] isKindOfClass:NSNumber.class] ||
         [c[@"CPUCount"] integerValue] < 1 || [c[@"CPUCount"] integerValue] > 64 ||
-        ![c[@"MemoryMiB"] isKindOfClass:NSNumber.class] || [c[@"MemoryMiB"] integerValue] < 1024 ||
+        ![c[@"MemoryMiB"] isKindOfClass:NSNumber.class] || [c[@"MemoryMiB"] integerValue] < (VIMIsXPWindowsGuest(c[@"Guest"]) ? 512 : 1024) ||
         ![c[@"Identifier"] isKindOfClass:NSString.class] ||
         ![[NSUUID alloc] initWithUUIDString:c[@"Identifier"]]) {
         Fail(error, VIMLocalized(@"ui.this-mac-s-configuration-is-invalid-or-not-supported-by-this-version", @"This Mac’s configuration is invalid or not supported by this version.")); return nil;
     }
     NSMutableArray *fileKeys=[NSMutableArray arrayWithArray:@[@"Disk",@"Firmware",@"NVRAM",@"BootMedia"]];
-    if([c[@"FirmwareSource"] isEqual:@"application"])[fileKeys removeObjectsInArray:@[@"Firmware",@"BootMedia"]];
+    if(VIMIsWindowsGuest(c[@"Guest"])||[@[@"seabios",@"ovmf"] containsObject:c[@"FirmwareSource"]?:@""]) {
+        fileKeys=[NSMutableArray arrayWithArray:@[@"Disk"]];
+    } else if([c[@"FirmwareSource"] isEqual:@"application"]) {
+        [fileKeys removeObjectsInArray:@[@"Firmware",@"BootMedia"]];
+    }
     if(c[@"BootMediaKind"]&&![@[@"legacy-opencore-iso",@"efi-disk"] containsObject:c[@"BootMediaKind"]]) {
         Fail(error,VIMLocalized(@"ui.this-mac-uses-an-unsupported-boot-media-format", @"This Mac uses an unsupported boot media format."));return nil;
     }
@@ -327,6 +377,16 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     }
     for (NSString *key in fileKeys) {
         id path = c[key];
+        if([key isEqual:@"Disk"]&&[c[@"DiskExternal"] isEqual:@YES]) {
+            if(![path isKindOfClass:NSString.class]||![path isAbsolutePath]) {
+                Fail(error,VIMLocalized(@"ui.the-package-contains-an-invalid-file-path", @"The package contains an invalid file path."));return nil;
+            }
+            NSNumber *regular=nil;
+            if(![[NSURL fileURLWithPath:path] getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error]||!regular.boolValue) {
+                Fail(error,[NSString stringWithFormat:VIMLocalized(@"ui.the-file-is-missing-or-outside-this-package", @"The %@ file is missing or outside this package."),key]);return nil;
+            }
+            continue;
+        }
         if([key isEqual:@"InstallerMedia"]&&[c[@"InstallerMediaShared"] isEqual:@YES]) {
             if(![path isKindOfClass:NSString.class]||![path isAbsolutePath]) {
                 Fail(error,VIMLocalized(@"ui.shared-installer-path-must-be-absolute", @"Shared installer path must be absolute."));return nil;
@@ -354,13 +414,18 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     (void)machine.diskCapacityBytes; // Warm on the library's background scan.
     return machine;
 }
+- (BOOL)firmwareSelectsInstaller {
+    if(self.windowsGuest)return NO;
+    NSString *nvram=self.configuration[@"NVRAM"];
+    if(![nvram isKindOfClass:NSString.class]||!nvram.length)return NO;
+    return VIMFirmwareBootTargetAtURL([self.URL URLByAppendingPathComponent:nvram])==VIMFirmwareBootInstaller;
+}
 - (BOOL)requiresStandardVGAForUpdate {
     // The native 10.13 update BaseSystem has none of the installed system's
     // OpenGL support. Its updater progresses on standard VGA, but stalled on
     // the installed VMware adapter. Use Apple's actual boot selection so the
     // normal installed system gets its original adapter back automatically.
-    return [self.guest isEqual:@"highsierra"]&&VIMFirmwareBootTargetAtURL(
-        [self.URL URLByAppendingPathComponent:self.configuration[@"NVRAM"]])==VIMFirmwareBootInstaller;
+    return !self.windowsGuest&&[self.guest isEqual:@"highsierra"]&&[self firmwareSelectsInstaller];
 }
 - (NSDictionary *)updaterDisplayRecord {
     NSDictionary *updater=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/UpdateDisplay.plist"]];
@@ -371,8 +436,8 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     return nil;
 }
 - (BOOL)hasPendingGuestUpdate {
-    if(self.configuration[@"InstallerMedia"])return NO;
-    if(VIMFirmwareBootTargetAtURL([self.URL URLByAppendingPathComponent:self.configuration[@"NVRAM"]])==VIMFirmwareBootInstaller)return YES;
+    if(self.windowsGuest||self.configuration[@"InstallerMedia"])return NO;
+    if([self firmwareSelectsInstaller])return YES;
     NSDictionary *updater=[self updaterDisplayRecord],*current=[self updateDisplayBaseline];
     if(updater) {
         // Keep the host awake beyond file publication and the graphics
@@ -384,11 +449,12 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     return [self hasPendingInPlaceUpdateWithBaseline:current];
 }
 - (BOOL)requiresInstallerDisplay {
+    if(self.windowsGuest)return NO;
     if(self.preMetalGuest)return YES;
     // Security updates boot a temporary OS without the installed system's PVG
     // patches. Preserve its verified receipt, but use software video whenever
     // Apple's live firmware variable explicitly selects that installer.
-    if(VIMFirmwareBootTargetAtURL([self.URL URLByAppendingPathComponent:self.configuration[@"NVRAM"]])==VIMFirmwareBootInstaller)return YES;
+    if([self firmwareSelectsInstaller])return YES;
     NSDictionary *updater=[self updaterDisplayRecord];
     if(updater) {
         NSDictionary *state=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/GuestInstallation.plist"]];
@@ -423,7 +489,7 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
        ![report[@"KernelMatchesSystem"] isEqual:@YES]||![report[@"InstalledRootPresent"] isEqual:@YES]||
        ![report[@"RecoveryToolsPresent"] isEqual:@NO]||![report[@"InstallerMarkers"] isEqual:@[]]||
        ![report[@"SetupComplete"] isEqual:@NO]||![report[@"NativePVGAvailable"] isEqual:@YES])return NO;
-    if(VIMFirmwareBootTargetAtURL([self.URL URLByAppendingPathComponent:self.configuration[@"NVRAM"]])==VIMFirmwareBootInstaller)return NO;
+    if([self firmwareSelectsInstaller])return NO;
     NSDictionary *previous=[NSDictionary dictionaryWithContentsOfURL:[self.URL URLByAppendingPathComponent:@"State/NativeBigSurDisplay.plist"]];
     if([previous[@"MachineIdentifier"] isEqual:self.configuration[@"Identifier"]]&&
        [previous[@"VolumeUUID"] isEqual:report[@"VolumeUUID"]]&&[previous[@"NativePVGAvailable"] isEqual:@YES])return NO;
@@ -468,10 +534,10 @@ static BOOL RemovePreparedMedia(NSString *path,NSURL *owner) {
     return VIMPendingInPlaceUpdate(observed,self.guest,baseline);
 }
 - (BOOL)prepareUpdaterDisplayForBoot:(NSError **)error {
+    if(self.windowsGuest)return YES;
     NSDictionary *record=[self updateDisplayBaseline];
     if(!record)return YES;
-    BOOL firmwareSelectsUpdate=VIMFirmwareBootTargetAtURL(
-        [self.URL URLByAppendingPathComponent:self.configuration[@"NVRAM"]])==VIMFirmwareBootInstaller;
+    BOOL firmwareSelectsUpdate=[self firmwareSelectsInstaller];
     if(!firmwareSelectsUpdate&&![self hasPendingInPlaceUpdateWithBaseline:record])return YES;
     return Save(record,[self.URL URLByAppendingPathComponent:@"State/UpdateDisplay.plist"],error);
 }
@@ -632,6 +698,16 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
 - (BOOL)saveSettings:(NSDictionary *)settings error:(NSError **)error {
     if(settings[@"PassthroughOpenGLEnabled"]&&![self.guest isEqual:@"mojave"])
         return Fail(error,VIMLocalized(@"vimmachine.the-opengl-renderer-selection-is-available-for-mojave-only", @"The OpenGL renderer selection is available for Mojave only."));
+    id passPower=settings[@"PassPowerStatus"];
+    if([passPower isKindOfClass:NSNumber.class]&&[passPower doubleValue]==1&&
+       !VIMGuestSupportsBatteryPassthrough(self.guest))
+        return Fail(error,VIMLocalized(@"vimmachine.battery-passthrough-is-not-supported-for-this-guest", @"Battery status passthrough is only available for Windows virtual machines."));
+    if(settings[@"autoTier3AOTOnIdleAC"]) {
+        NSMutableDictionary *normalized=[settings mutableCopy];
+        if(!normalized[@"AutoTier3AOTOnIdleAC"])normalized[@"AutoTier3AOTOnIdleAC"]=normalized[@"autoTier3AOTOnIdleAC"];
+        [normalized removeObjectForKey:@"autoTier3AOTOnIdleAC"];
+        settings=normalized;
+    }
     NSSet *allowed=EditableSettingKeys();
     for(NSString *key in settings)if(![allowed containsObject:key])return Fail(error,VIMLocalized(@"ui.unsupported-setting", @"Unsupported setting."));
     // Stage edits independently of the live launch snapshot. Never rewrite the
@@ -1064,6 +1140,174 @@ static BOOL AssistantHostGraphicsStaged(NSDictionary *assembly,NSString *guest) 
     if (!Save(c, [stage URLByAppendingPathComponent:@"Machine.plist"], error) ||
         !Save(@{@"Phase":@"complete", @"Source":disk.path}, [stage URLByAppendingPathComponent:@"State/Import.plist"], error) ||
         !PublishPreparedPackage(stage,destination,error)) return nil;
+    return [self loadURL:destination error:error];
+}
+static BOOL CreateAlignedXPDisk(NSURL *stage, NSURL *qemuImage, NSUInteger diskGiB, NSURL *diskURL, NSError **error) {
+    NSData *mbr = [VIMMachine alignedXPMBRForDiskGiB:diskGiB];
+    NSURL *seed = [stage URLByAppendingPathComponent:@"Disks/AlignedSeed.raw"];
+    int fd = open(seed.fileSystemRepresentation, O_CREAT | O_RDWR | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return Fail(error, @"Could not create staging disk image.");
+    uint64_t virtualBytes = (uint64_t)diskGiB << 30;
+    ssize_t wrote = pwrite(fd, mbr.bytes, mbr.length, 0);
+    int truncErr = (wrote == (ssize_t)mbr.length && ftruncate(fd, (off_t)virtualBytes) == 0) ? 0 : errno;
+    close(fd);
+    if (wrote != (ssize_t)mbr.length || truncErr != 0) {
+        unlink(seed.fileSystemRepresentation);
+        return Fail(error, @"Could not initialize aligned Windows XP partition table.");
+    }
+    BOOL ok = Run(qemuImage, @[@"convert", @"-f", @"raw", @"-O", @"qcow2", seed.path, diskURL.path],
+                  [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"], error);
+    unlink(seed.fileSystemRepresentation);
+    return ok;
+}
++ (NSData *)alignedXPMBRForDiskGiB:(NSUInteger)diskGiB {
+    // 16-bit x86 EDD LBA MBR chainloader (relocates 0x7C00->0x0600, boots active 0x80 partition via INT 13h AH=42h).
+    static const uint8_t kMBRBoot[98] = {
+        0xfa, 0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, 0xfb, 0xbe, 0x00, 0x7c,
+        0xbf, 0x00, 0x06, 0xb9, 0x00, 0x01, 0xfc, 0xf3, 0xa5, 0xea, 0x1e, 0x06, 0x00, 0x00, 0xbe, 0xbe,
+        0x07, 0xb9, 0x04, 0x00, 0x80, 0x3c, 0x80, 0x74, 0x0a, 0x83, 0xc6, 0x10, 0xe2, 0xf6, 0xcd, 0x18,
+        0xf4, 0xeb, 0xfd, 0x6a, 0x00, 0x6a, 0x00, 0xff, 0x74, 0x0a, 0xff, 0x74, 0x08, 0x6a, 0x00, 0x68,
+        0x00, 0x7c, 0x6a, 0x01, 0x6a, 0x10, 0xb4, 0x42, 0x89, 0xf3, 0x89, 0xe6, 0xcd, 0x13, 0x72, 0xde,
+        0x83, 0xc4, 0x10, 0x89, 0xde, 0x81, 0x3e, 0xfe, 0x7d, 0x55, 0xaa, 0x75, 0xd1, 0xea, 0x00, 0x7c,
+        0x00, 0x00
+    };
+    uint8_t mbr[512] = {0};
+    memcpy(mbr, kMBRBoot, sizeof(kMBRBoot));
+    uint32_t diskSig = arc4random();
+    if (!diskSig) diskSig = 0x56494D01u;
+    uint32_t sigLE = OSSwapHostToLittleInt32(diskSig);
+    memcpy(mbr + 440, &sigLE, 4);
+    uint64_t totalSectors = ((uint64_t)diskGiB << 30) / 512ULL;
+    const uint32_t startLBA = 2048u;
+    uint64_t partSectors64 = totalSectors > startLBA ? (totalSectors - startLBA) : 0;
+    uint32_t partSectors = (uint32_t)MIN(partSectors64, (uint64_t)UINT32_MAX);
+    uint64_t endLBA = (uint64_t)startLBA + partSectors - 1ULL;
+    mbr[446] = 0x80;
+    mbr[447] = 32;
+    mbr[448] = 33;
+    mbr[449] = 0;
+    mbr[450] = 0x07;
+    if (endLBA >= 1024ULL * 255ULL * 63ULL) {
+        mbr[451] = 0xFE; mbr[452] = 0xFF; mbr[453] = 0xFF;
+    } else {
+        uint32_t cyl = (uint32_t)(endLBA / (255u * 63u));
+        uint32_t rem = (uint32_t)(endLBA % (255u * 63u));
+        mbr[451] = (uint8_t)(rem / 63u);
+        mbr[452] = (uint8_t)(((rem % 63u) + 1u) | ((cyl >> 2) & 0xC0u));
+        mbr[453] = (uint8_t)(cyl & 0xFFu);
+    }
+    uint32_t startLE = OSSwapHostToLittleInt32(startLBA);
+    uint32_t lenLE = OSSwapHostToLittleInt32(partSectors);
+    memcpy(mbr + 454, &startLE, 4);
+    memcpy(mbr + 458, &lenLE, 4);
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    return [NSData dataWithBytes:mbr length:sizeof(mbr)];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(NSURL *)installerISO
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error {
+    return [self createWindowsGuest:guest name:name diskGiB:diskGiB cores:cores memoryMiB:memoryMiB
+        diskBus:nil installerISO:installerISO library:library qemuImage:qemuImage error:error];
+}
++ (instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(NSString *)diskBus
+    installerISO:(NSURL *)installerISO library:(NSURL *)library qemuImage:(NSURL *)qemuImage
+    error:(NSError **)error {
+    if(!VIMIsWindowsGuest(guest)||!NameValid(name)||diskGiB<20||diskGiB>2048||!library.isFileURL) {
+        Fail(error,@"Choose a supported Windows version, a valid name, and a disk size from 20 to 2048 GB.");return nil;
+    }
+    if(diskBus&&![@[@"ide",@"ahci",@"virtio",@"virtio-blk"] containsObject:diskBus]) {
+        Fail(error,@"Unsupported Windows disk controller.");return nil;
+    }
+    NSFileManager *fm=NSFileManager.defaultManager;
+    library=[VIMLibraryLocation machinesURLForLibrary:library];
+    if(![fm createDirectoryAtURL:library withIntermediateDirectories:YES attributes:nil error:error])return nil;
+    NSNumber *regular=nil;
+    if(!qemuImage.isFileURL||![qemuImage.URLByResolvingSymlinksInPath getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error]||!regular.boolValue) {
+        Fail(error,@"The qemu-img disk tool is missing from the application runtime.");return nil;
+    }
+    if(installerISO) {
+        NSNumber *isoRegular=nil;
+        if(!installerISO.isFileURL||![installerISO.URLByResolvingSymlinksInPath getResourceValue:&isoRegular forKey:NSURLIsRegularFileKey error:error]||!isoRegular.boolValue) {
+            Fail(error,@"The selected Windows ISO image could not be found.");return nil;
+        }
+    }
+    NSString *identifier=NSUUID.UUID.UUIDString;
+    NSURL *stage=[library URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.creating",identifier]];
+    NSURL *destination=NewPackageURL(library,name);
+    if(![fm createDirectoryAtURL:stage withIntermediateDirectories:NO attributes:nil error:error])return nil;
+    BOOL ok=YES;
+    for(NSString *folder in @[@"Disks",@"State",@"Logs"])
+        if(!(ok=[fm createDirectoryAtURL:[stage URLByAppendingPathComponent:folder] withIntermediateDirectories:NO attributes:nil error:error]))break;
+    NSURL *disk=[stage URLByAppendingPathComponent:@"Disks/System.qcow2"];
+    BOOL isXP=VIMIsXPWindowsGuest(guest);
+    if(ok) {
+        if(isXP) {
+            ok=CreateAlignedXPDisk(stage,qemuImage,diskGiB,disk,error);
+        } else {
+            ok=Run(qemuImage,@[@"create",@"-f",@"qcow2",disk.path,[NSString stringWithFormat:@"%luG",(unsigned long)diskGiB]],
+                   [stage URLByAppendingPathComponent:@"Logs/CreateDisk.log"],error);
+        }
+    }
+    if(!ok){[fm removeItemAtURL:stage error:nil];return nil;}
+#if defined(__arm64__)
+    BOOL appleSilicon=YES;
+#else
+    BOOL appleSilicon=NO;
+#endif
+    BOOL uefi=VIMIsUEFIWindowsGuest(guest);
+    NSUInteger clampedCores=MAX((NSUInteger)1,MIN(cores?:(isXP?6:4),VIMMaximumProcessorCount(nil,appleSilicon)));
+    NSString *resolvedBus=diskBus.length?diskBus:(isXP?@"ide":@"ahci");
+    NSUInteger maxWinMem=VIMMaximumMemoryMiB(@{@"Guest":guest},appleSilicon);
+    NSUInteger clampedMemory=MAX((NSUInteger)(isXP?512:1024),MIN(memoryMiB?:(isXP?3072:4096),maxWinMem));
+    NSMutableArray<NSDictionary *> *defaultShares=[NSMutableArray array];
+    NSString *downloadsPath=[NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+    BOOL downloadsIsDir=NO;
+    if([fm fileExistsAtPath:downloadsPath isDirectory:&downloadsIsDir]&&downloadsIsDir) {
+        [defaultShares addObject:@{@"Name":@"Downloads",@"Path":downloadsPath,@"ReadOnly":@YES}];
+    }
+    BOOL liveHiDPI=VIMWindowsGuestSupportsLiveHiDPI(guest);
+    NSMutableDictionary *base=[@{
+        @"FormatVersion":@1,
+        @"Identifier":identifier,
+        @"Guest":guest,
+        @"CPUCount":@(clampedCores),
+        @"MemoryMiB":@(clampedMemory),
+        @"Disk":@"Disks/System.qcow2",
+        @"DiskFormat":@"qcow2",
+        @"DiskBus":resolvedBus,
+        @"DiskGiB":@(diskGiB),
+        @"FirmwareSource":uefi?@"ovmf":@"seabios",
+        @"NetworkAdapter":isXP?@"rtl8139":(uefi?@"e1000e":@"e1000"),
+        @"WindowsGPU":@"vmware-svga",
+        @"InstallState":@"installed",
+        @"DisplayMode":liveHiDPI?@"retina":@"scaled",
+        @"RetinaEnabled":@(liveHiDPI),
+        @"AutoDisplayScalingEnabled":@(liveHiDPI),
+        @"DynamicResolutionEnabled":@YES,
+        @"DisplayRefreshRate":@"auto",
+        @"AudioEnabled":@YES,
+        @"NetworkConnected":@YES,
+        @"SharedFoldersEnabled":@YES,
+        @"ClipboardSyncEnabled":@YES,
+        @"AutoFitEnabled":@YES,
+        @"AutoTier3AOTOnIdleAC":@YES,
+        @"SharedFolders":defaultShares,
+    } mutableCopy];
+    if(installerISO.path.length)base[@"OpticalMedia"]=installerISO.URLByResolvingSymlinksInPath.path;
+    NSMutableDictionary *configuration=[VIMNetworkConfigurationWithDefaults(base,library,destination) mutableCopy];
+    if(!configuration) {
+        [fm removeItemAtURL:stage error:nil];
+        Fail(error,@"No local connection ports are available. Close unused virtual machines or network services, then try again.");
+        return nil;
+    }
+    if(!Save(configuration,[stage URLByAppendingPathComponent:@"Machine.plist"],error)) {
+        [fm removeItemAtURL:stage error:nil];return nil;
+    }
+    if(!PublishPreparedPackage(stage,destination,error)) {
+        [fm removeItemAtURL:stage error:nil];return nil;
+    }
     return [self loadURL:destination error:error];
 }
 + (instancetype)createGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB

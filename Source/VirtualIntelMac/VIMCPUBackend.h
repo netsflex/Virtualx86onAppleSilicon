@@ -8,10 +8,16 @@ static inline BOOL VIMCPUUsesEmulation(NSDictionary *configuration,BOOL appleSil
     if(!appleSilicon)return NO; // Intel hosts use native HVF, even for an ARM-created Mac.
     return [VIMCPUBackend(configuration) isEqual:@"tcg"];
 }
-// 2.2.1 Hybrid Hypervisor enforces MAX_VCPUS = 8 and GPA ramTop <= 32 GiB
+static inline NSString *VIMX87Mode(NSDictionary *configuration) {
+    NSString *mode=configuration[@"X87Mode"];
+    if([mode isEqual:@"accurate"]||[mode isEqual:@"balanced"]||[mode isEqual:@"fast"])return mode;
+    return @"balanced";
+}
+// 2.2.1 Hybrid Hypervisor enforces MAX_VCPUS = 16 and GPA ramTop <= 32 GiB
 // (with Q35 placing 2 GiB below 4 GiB, ramBytes <= 30 GiB = 30720 MiB).
-static const NSUInteger VIMHybridMaximumVCPUs=8;
+static const NSUInteger VIMHybridMaximumVCPUs=16;
 static const NSUInteger VIMHybridMaximumMemoryMiB=30*1024;
+static const NSUInteger VIMXPMaximumMemoryMiB=16384;
 static inline NSUInteger VIMMaximumProcessorCount(NSDictionary *configuration,BOOL appleSilicon) {
     NSUInteger host=MAX((NSUInteger)1,NSProcessInfo.processInfo.processorCount);
     NSUInteger cap=(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))?VIMHybridMaximumVCPUs:64;
@@ -19,9 +25,10 @@ static inline NSUInteger VIMMaximumProcessorCount(NSDictionary *configuration,BO
 }
 static inline NSUInteger VIMMaximumMemoryMiB(NSDictionary *configuration,BOOL appleSilicon) {
     NSUInteger hostMiB=(NSUInteger)MAX(1024ULL,NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL));
-    if(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))
-        return MIN(VIMHybridMaximumMemoryMiB,hostMiB);
-    return MIN((NSUInteger)(1024ULL*1024ULL),hostMiB);
+    NSUInteger cap=(appleSilicon&&!VIMCPUUsesEmulation(configuration,appleSilicon))?
+        MIN(VIMHybridMaximumMemoryMiB,hostMiB):MIN((NSUInteger)(1024ULL*1024ULL),hostMiB);
+    if([configuration[@"Guest"] isEqual:@"winxp"])return MIN(VIMXPMaximumMemoryMiB,cap);
+    return cap;
 }
 
 // Runtime-only regression comparisons stay in the normally signed app, with
@@ -68,4 +75,8 @@ static inline NSDictionary<NSString *,NSString *> *VIMHybridBaselineEnvironment(
         @"LC_HVDBT_PAGE_REP":@"0",@"LC_HVDBT_PROFILE_SHIFT_HELPERS":@"0",
         @"LC_HVDBT_PROFILE_INVALIDATION":@"0",@"LC_HVDBT_PROFILE_COMPILE_INPUTS":@"0",
         @"LC_HVDBT_MMU_OBSERVATIONS":@"0",@"ENGINE_TRACE":@"0"};
+}
+
+static inline NSDictionary<NSString *,NSString *> *VIMWindowsHybridEnvironment(void) {
+    return @{@"LC_HVDBT_FAST_FLAGS":@"1",@"LC_HVDBT_FEX":@"0",@"ENGINE_TRACE":@"0"};
 }

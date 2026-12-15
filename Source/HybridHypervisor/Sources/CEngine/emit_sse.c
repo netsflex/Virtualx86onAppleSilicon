@@ -4,21 +4,6 @@
 #include "engine_api.h"
 #include "tr_internal.h"
 
-static inline void sse_aes_flush_one(int r) {
-    if (tr_aes_mask & (1u << r)) {
-        E(0x6E201C00u | (u32)tr_aes_key[r] << 16 | (u32)r << 5 | (u32)r); // eor vr.16b, vr.16b, vk.16b
-        tr_aes_mask &= (u16)~(1u << r);
-    }
-}
-
-void sse_aes_flush_all(void) {
-    u16 m = tr_aes_mask;
-    tr_aes_mask = 0;
-    for (int r = 0; m; r++, m >>= 1)
-        if (m & 1)
-            E(0x6E201C00u | (u32)tr_aes_key[r] << 16 | (u32)r << 5 | (u32)r);
-}
-
 static void logic_imm(int sf, int opc, int rd, int rn, u64 imm) {
     u32 enc = 0;
     logimm(imm, sf, &enc);
@@ -172,6 +157,38 @@ static void align16(int r) {
     svc(SVC_GP0);
 }
 
+static _Thread_local struct {
+    u8 base, index, scale, seg, form, low, bits;
+} aligned_seen[4];
+static _Thread_local int aligned_count;
+
+void tr_alignment_forget(void) { aligned_count = 0; }
+
+bool tr_alignment_keeps(const Insn *in) {
+    if (in->op == OP_EXT)
+        return ext_insn_keeps_gprs(in);
+    if (in->op != OP_SSE || in->sub)
+        return false;
+    int o = in->opc;
+    return (o >= 0x10 && o <= 0x17) || o == 0x28 || o == 0x29 || o == 0x2B ||
+           (o >= 0x51 && o <= 0x7D) || o == 0x7F || o == 0xC2 || o == 0xC6 || (o >= 0xD0 && o != 0xD7);
+}
+
+static bool aligned_already(const Insn *in, int bits) {
+    u8 form = (u8)(in->no_base | (in->no_index << 1) | (in->addr32 << 2) | (in->addr16 << 3));
+    u8 low = (u8)(in->disp & 31);
+    for (int i = 0; i < aligned_count && i < 4; i++) {
+        if (aligned_seen[i].base == in->base && aligned_seen[i].index == in->index &&
+            aligned_seen[i].scale == in->scale && aligned_seen[i].seg == in->seg &&
+            aligned_seen[i].form == form && aligned_seen[i].bits >= bits &&
+            !((aligned_seen[i].low ^ low) & ((1 << bits) - 1))) {
+            return true;
+        }
+    }
+    aligned_seen[aligned_count++ & 3] = (typeof(aligned_seen[0])){in->base, in->index, in->scale, in->seg, form, low, (u8)bits};
+    return false;
+}
+
 static Addr mem16(const Insn *in, bool check) {
     if (!check || !tr_precise_flags)
         return addr_prepare(in, 16);
@@ -179,7 +196,7 @@ static Addr mem16(const Insn *in, bool check) {
     // RIP-relative addresses without FS/GS have known low bits. Address-size
     // truncation preserves them, so an aligned constant cannot take #GP here.
     bool aligned_constant = in->riprel && !in->seg && !((in->next + (u64)in->disp) & 15);
-    if (!aligned_constant)
+    if (!aligned_constant && (in->riprel || !aligned_already(in, 4)))
         align16(r);
     Addr a = {.base = r};
     return a;
@@ -243,6 +260,27 @@ static void fp_arith(const Insn *in, FpOp op) {
         if (!tr_fpcr_merges_scalar)
             ins_elem(in->reg, 0, V_S0, 0, 1 << kind);
     }
+}
+
+// x86 MIN/MAX returns src2 on NaN or signed zeros (dst < src ? dst : src, or dst > src ? dst : src).
+// On M2+ (FEAT_AFP / FPCR.AH=1), ARM64 FMIN/FMAX matches x86 directly; on M1 (!tr_fpcr_merges_scalar), use FCMGT + BSL.
+static void fp_minmax(const Insn *in, bool is_max) {
+    if (tr_fpcr_merges_scalar) {
+        fp_arith(in, is_max ? fp_max : fp_min);
+        return;
+    }
+    int kind = in->pfx == 0xF3 ? 2 : in->pfx == 0xF2 ? 3 : 4;
+    int s = src_op(in, kind, true);
+    int d = in->reg;
+    bool isd = kind == 3 || (kind == 4 && in->pfx == 0x66);
+    u32 fsz = isd ? 1u << 22 : 0;
+    u32 gt = (kind == 4 ? 0x6EA0E400u : 0x7EA0E400u) | fsz;
+    RRR(gt, V_S1, is_max ? d : s, is_max ? s : d);
+    RRR(0x6E601C00u, V_S1, d, s); // bsl v25.16b, v_d.16b, v_s.16b
+    if (kind == 4)
+        RRR(0x4EA01C00u, d, V_S1, V_S1); // mov v_d.16b, v25.16b
+    else
+        ins_elem(d, 0, V_S1, 0, 1 << kind);
 }
 
 // x86 cmpps predicates (hardware masks imm8 to 3 bits for legacy SSE).
@@ -447,6 +485,47 @@ static void emit_lanes32(int d, int src1, int src2, int imm) {
 
 static void lanes32(const Insn *in, int src1, int src2) {
     emit_lanes32(in->reg, src1, src2, (int)in->imm);
+}
+
+static void shuffle16(int rd, int s, int imm, bool high) {
+    int idx[4] = {imm & 3, (imm >> 2) & 3, (imm >> 4) & 3, (imm >> 6) & 3};
+    int base = high ? 4 : 0;
+    if (imm == 0xE4) {
+        vmov(rd, s);
+        return;
+    }
+    u32 op = imm == 0x1B   ? 0x0E600800u // rev64.4h
+             : imm == 0xB1 ? 0x2E600800u // rev32.4h
+             : imm == 0x50 ? 0x0E403800u // zip1.4h
+             : imm == 0xFA ? 0x0E407800u // zip2.4h
+             : imm == 0x88 ? 0x0E401800u // uzp1.4h
+             : imm == 0xDD ? 0x0E405800u // uzp2.4h
+             : imm == 0xA0 ? 0x0E402800u // trn1.4h
+             : imm == 0xF5 ? 0x0E406800u // trn2.4h
+                           : 0;
+    int rot = imm == 0x39 ? 2 : imm == 0x4E ? 4 : imm == 0x93 ? 6 : 0;
+    if (idx[0] == idx[1] && idx[1] == idx[2] && idx[2] == idx[3]) {
+        E(0x0E020400u | (u32)(base + idx[0]) << 18 | (u32)s << 5 | V_S0); // dup.4h
+    } else if (op || rot) {
+        int x = s;
+        if (high) {
+            E(0x6E004000u | (u32)s << 16 | (u32)s << 5 | V_S1); // ext #8 -> high half low
+            x = V_S1;
+        }
+        if (rot)
+            E(0x2E000000u | (u32)x << 16 | (u32)rot << 11 | (u32)x << 5 | V_S0); // ext.8b
+        else if (imm == 0x1B || imm == 0xB1)
+            RR(op, V_S0, x);
+        else
+            RRR(op, V_S0, x, x);
+    } else {
+        E(0x0E020400u | (u32)(base + idx[0]) << 18 | (u32)s << 5 | V_S0);
+        for (int k = 1; k < 4; k++)
+            if (idx[k] != idx[0])
+                ins_elem(V_S0, k, s, base + idx[k], 2);
+    }
+    vmov(rd, s);
+    ins_elem(rd, high, V_S0, 0, 8);
 }
 
 // pmovmskb: 6-insn zero-constant NEON USHR+USRA bit-pack, single UMOV, no NZCV.
@@ -1040,40 +1119,11 @@ static void emit_sse41(const Insn *in, int live) {
         case 0xDE:
         case 0xDF: { // x86 xors the round key last, ARM first: AESE/AESD with a zero key, then the xor
             bool dec = opc >= 0xDE, last = opc & 1;
-            if (in->rm_reg && s != d) {
-                sse_aes_flush_one(s);
-                for (int r = 0; r < 16; r++)
-                    if (r != d && (tr_aes_mask & (1u << r)) && tr_aes_key[r] == d)
-                        sse_aes_flush_one(r);
-                if (tr_aes_mask & (1u << d)) {
-                    int kprev = tr_aes_key[d];
-                    tr_aes_mask &= (u16)~(1u << d);
-                    RR(dec ? 0x4E285800u : 0x4E284800u, d, kprev);
-                } else {
-                    E(0x4F00E400u | V_S0); // movi v24.16b, #0
-                    RR(dec ? 0x4E285800u : 0x4E284800u, d, V_S0);
-                }
-                if (!last)
-                    RR(dec ? 0x4E287800u : 0x4E286800u, d, d);
-                RRR(0x6E201C00u, d, d, s); // the round key now: xmm_d must be architectural at the next x86 boundary
-                return;
-            }
-            for (int r = 0; r < 16; r++)
-                if (r != d && (tr_aes_mask & (1u << r)) && tr_aes_key[r] == d)
-                    sse_aes_flush_one(r);
             int tmp = (s == d) ? V_S1 : d;
-            if (s == d)
-                sse_aes_flush_one(d);
             if (tmp != d)
                 vmov(tmp, d);
-            if (tr_aes_mask & (1u << d)) {
-                int kprev = tr_aes_key[d];
-                tr_aes_mask &= (u16)~(1u << d);
-                RR(dec ? 0x4E285800u : 0x4E284800u, tmp, kprev);
-            } else {
-                E(0x4F00E400u | V_S0); // movi v24.16b, #0
-                RR(dec ? 0x4E285800u : 0x4E284800u, tmp, V_S0);
-            }
+            E(0x4F00E400u | V_S0); // movi v24.16b, #0
+            RR(dec ? 0x4E285800u : 0x4E284800u, tmp, V_S0);
             if (!last)
                 RR(dec ? 0x4E287800u : 0x4E286800u, tmp, tmp);
             RRR(0x6E201C00u, d, tmp, s);
@@ -1083,9 +1133,37 @@ static void emit_sse41(const Insn *in, int live) {
     svc(SVC_UD);
 }
 
+extern _Thread_local bool tr_x87_resident;
+extern _Thread_local bool tr_avx_active;
+
+static _Thread_local bool sse_mmx_reset_wired = false;
+static _Thread_local bool sse_mmx_entered = false;
+static _Thread_local bool sse_mmx_res_mode = false;
+static _Thread_local u8 sse_mmx_exp_written = 0;
+static _Thread_local u8 sse_mmx_reg_valid = 0;
+
+static inline void sse_mmx_seq_break(void) {
+    sse_mmx_entered = false;
+    sse_mmx_exp_written = 0;
+    sse_mmx_reg_valid = 0;
+}
+
+void sse_mmx_cache_reset(void) {
+    sse_mmx_reset_wired = true;
+    sse_mmx_seq_break();
+}
+
 // MMX: the operands in vectors whose upper halves are zero, the xmm form of the operation on those, and the low half written back. Every
 // path touches NEON first, so CR0.TS gives #NM as it does for SSE. Like TCG this raises no #MF for a pending x87 exception.
 static void mm_ldst(bool load, int v, int mm) {
+    if (load && tr_x87_resident) {
+        // Flush resident x87 double cache only if slot `mm` is currently live in d(8+mm).
+        u32 *no_flush = tr_cc;
+        tbz(0, 9, mm, 0);
+        movimm(S0, 3);
+        svc(SVC_AVX_MODE);
+        *no_flush |= ((u32)(tr_cc - no_flush) & 0x3fffu) << 5;
+    }
     Addr a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, mm) + mm * 8};
     vldst(3, load, v, a);
     if (load)
@@ -1101,40 +1179,338 @@ static void mmx_enter(void) {
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_top)};
     movimm(S1, 0xFF00);
     ldst(0, 2, S1, a);
+    if (tr_x87_resident) {
+        bfi(0, 8, S1, 0, 16);
+        logic_imm(0, 0, 9, 9, 0xFFFFFF00ULL);
+    }
 }
 static void mmx_emms(void) {
     ldst(0, 8, XZR, (Addr){.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_d_valid)});
     Addr a = {.base = CTX, .imm = __builtin_offsetof(EngineCtx, fp_tags)};
     ldst(0, 1, XZR, a);
+    if (tr_x87_resident) {
+        logic_imm(0, 0, 9, 9, 0xFFFFFF00ULL);
+        logic_imm(0, 0, 8, 8, 0xFFFF00FFULL);
+    }
 }
-void emit_sse(const Insn *in, int live);
+
+// Resident 32-bit helpers: Monitor/vectors.s syncs w8/w9 <-> ctx on every trap/exit, so hot MMX loops avoid ctx->fp_top/fp_d_valid writes
+// and collapse x87 flush + tag checks into one guard.
+static void mmx_res_ensure_flushed(void) {
+    logic_imm(0, 0, S1, 9, 0xFF);
+    u32 *no_flush = tr_cc;
+    cbz(0, 0, S1, 0);
+    movimm(S0, 3);
+    svc(SVC_AVX_MODE);
+    patch_cb(no_flush, tr_cc);
+}
+
+static void mmx_res_ensure_entered_post(void) {
+    // Only called when !entered_here (after flush + memop succeeded); branchless 2-insn commit is faster than test+cbz.
+    movimm(S1, 0xFF00);
+    bfi(0, 8, S1, 0, 16);
+}
+
+static void mmx_res_prepare_reg_only(void) {
+    ubfx(0, S0, 8, 0, 16);
+    logic_imm(0, 2, S0, S0, 0xFF00);
+    logic_imm(0, 0, S1, 9, 0xFF);
+    logic_reg(0, 1, 0, S0, S0, S1);
+    u32 *fast = tr_cc;
+    cbz(0, 0, S0, 0);
+    E(0x4F00E400u | 28); // trigger #NM before mutating w8/w9
+    u32 *no_svc = tr_cc;
+    cbz(0, 0, S1, 0);
+    movimm(S0, 3);
+    svc(SVC_AVX_MODE);
+    patch_cb(no_svc, tr_cc);
+    movimm(S1, 0xFF00);
+    bfi(0, 8, S1, 0, 16);
+    patch_cb(fast, tr_cc);
+}
+
+static void mmx_res_load_v(int v, int mm, bool allow_vcache, bool need_zero_hi) {
+    if (allow_vcache && (sse_mmx_reg_valid & (1u << mm))) {
+        int cached = 16 + mm;
+        if (v != cached || need_zero_hi)
+            E(0x1E604000u | (u32)cached << 5 | (u32)v); // fmov d_v, d_cached (zeroes [127:64])
+        return;
+    }
+    Addr a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, mm) + mm * 8};
+    vldst(3, true, v, a);
+    if (allow_vcache && v == 16 + mm)
+        sse_mmx_reg_valid |= (u8)(1u << mm);
+}
+
+static void mmx_res_store_v(int v, int mm, bool allow_vcache, bool track_exp) {
+    Addr a = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, mm) + mm * 8};
+    vldst(3, false, v, a);
+    if (allow_vcache) {
+        int cached = 16 + mm;
+        if (v != cached)
+            E(0x1E604000u | (u32)v << 5 | (u32)cached);
+        sse_mmx_reg_valid |= (u8)(1u << mm);
+    }
+    if (!track_exp || !(sse_mmx_exp_written & (1u << mm))) {
+        Addr e = {.base = CTX, .imm = (i64)__builtin_offsetof(EngineCtx, fp_exp) + mm * 2};
+        movimm(S1, 0xFFFF);
+        ldst(0, 2, S1, e);
+        if (track_exp)
+            sse_mmx_exp_written |= (u8)(1u << mm);
+    }
+}
+
+// Returns 1 if (reg == rm) always produces all-zero, 2 if all-ones, 0 otherwise.
+static inline int sse_same_reg_const(int opc) {
+    if (opc == 0xEF || opc == 0xDF || opc == 0x55 || opc == 0x57 ||
+        (opc >= 0xF8 && opc <= 0xFB) || (opc >= 0x64 && opc <= 0x66))
+        return 1;
+    if (opc >= 0x74 && opc <= 0x76)
+        return 2;
+    return 0;
+}
+
+static void emit_sse_core(const Insn *in, int live);
 static void emit_mmx(const Insn *in, int live) {
     enum { A = 28, B = 29 }; // the operations use v24-v27 and V_MEM
     int opc = in->opc, dm = in->reg & 7, sm = in->rm & 7, write = dm;
     Insn t = *in;
     t.pfx = 0x66;
-    switch (opc) {
-        case 0x77:
+
+    if (opc == 0x77) {
+        if (tr_x87_resident) {
+            E(0x4F00E400u | A);
+            logic_imm(0, 0, 9, 9, 0xFFFFFF00ULL);
+            logic_imm(0, 0, 8, 8, 0xFFFF00FFULL);
+        } else {
             mm_ldst(true, A, 0);
             mmx_emms();
-            return;
-        case 0xF7:
-            bad(in, "maskmovq (MMX)");
-            return;
-        case 0x6C:
-        case 0x6D:
-        case 0xD6:
-        case 0xF0:
+        }
+        sse_mmx_seq_break();
+        return;
+    }
+    if (opc == 0xF7) {
+        bad(in, "maskmovq (MMX)");
+        sse_mmx_seq_break();
+        return;
+    }
+    if (opc == 0x6C || opc == 0x6D || opc == 0xD6 || opc == 0xF0 ||
+        ((opc == 0xC5 || opc == 0xD7) && !in->rm_reg) ||
+        (opc == 0xE7 && in->rm_reg)) {
+        svc(SVC_UD);
+        sse_mmx_seq_break();
+        return;
+    }
+    if (opc == 0x71 || opc == 0x72 || opc == 0x73) {
+        int sub = in->reg & 7;
+        int kind = sub == 6 ? 0 : sub == 2 ? 1 : sub == 4 && opc != 0x73 ? 2 : -1;
+        if (kind < 0) {
             svc(SVC_UD);
+            sse_mmx_seq_break();
             return;
+        }
+    }
+
+    if (tr_x87_resident) {
+        // Keep sse_mmx_entered, fp_exp tracking, and d16..d23 read cache warm across interleaved
+        // integer ALU/addr/mov/branch-fallthrough instructions; cleared at targets/calls/x87/SSE/EMMS.
+        bool seq_ok = sse_mmx_reset_wired && sse_mmx_entered && sse_mmx_res_mode;
+        if (!seq_ok) {
+            sse_mmx_entered = false;
+            sse_mmx_exp_written = 0;
+            sse_mmx_reg_valid = 0;
+        }
+        bool allow_vcache = sse_mmx_reset_wired && !tr_avx_active;
+        bool track_exp = sse_mmx_reset_wired;
+        bool entered_here = sse_mmx_entered;
+        bool wrote_mm = true;
+
+        if (!entered_here) {
+            if (in->rm_reg) {
+                mmx_res_prepare_reg_only();
+                entered_here = true;
+            } else {
+                mmx_res_ensure_flushed();
+            }
+        }
+
+        switch (opc) {
+            case 0x6E: {
+                int dst_v = allow_vcache ? 16 + dm : A;
+                t.reg = (u8)dst_v;
+                emit_sse_core(&t, live);
+                mmx_res_store_v(dst_v, dm, allow_vcache, track_exp);
+                if (!entered_here)
+                    mmx_res_ensure_entered_post();
+                break;
+            }
+            case 0x7E: {
+                int src_v = allow_vcache ? 16 + dm : A;
+                mmx_res_load_v(src_v, dm, allow_vcache, false);
+                t.reg = (u8)src_v;
+                emit_sse_core(&t, live);
+                if (!entered_here)
+                    mmx_res_ensure_entered_post();
+                wrote_mm = false;
+                break;
+            }
+            case 0x6F: {
+                int dst_v = allow_vcache ? 16 + dm : A;
+                if (in->rm_reg) {
+                    if (dm != sm || !(allow_vcache && (sse_mmx_reg_valid & (1u << dm)) &&
+                                      (!track_exp || (sse_mmx_exp_written & (1u << dm))))) {
+                        int src_v = allow_vcache ? 16 + sm : A;
+                        mmx_res_load_v(src_v, sm, allow_vcache, false);
+                        mmx_res_store_v(src_v, dm, allow_vcache, track_exp);
+                    }
+                } else {
+                    vldst(3, true, dst_v, addr_prepare(in, 8));
+                    mmx_res_store_v(dst_v, dm, allow_vcache, track_exp);
+                    if (!entered_here)
+                        mmx_res_ensure_entered_post();
+                }
+                break;
+            }
+            case 0xE7:
+            case 0x7F: {
+                if (in->rm_reg) {
+                    if (dm != sm || !(allow_vcache && (sse_mmx_reg_valid & (1u << dm)) &&
+                                      (!track_exp || (sse_mmx_exp_written & (1u << dm))))) {
+                        int src_v = allow_vcache ? 16 + dm : A;
+                        mmx_res_load_v(src_v, dm, allow_vcache, false);
+                        mmx_res_store_v(src_v, sm, allow_vcache, track_exp);
+                    }
+                } else {
+                    Addr a = addr_prepare(in, 8);
+                    int src_v = allow_vcache ? 16 + dm : A;
+                    mmx_res_load_v(src_v, dm, allow_vcache, false);
+                    vldst(3, false, src_v, a);
+                    if (!entered_here)
+                        mmx_res_ensure_entered_post();
+                    wrote_mm = false;
+                }
+                break;
+            }
+            case 0x71:
+            case 0x72:
+            case 0x73: {
+                int dst_v = allow_vcache ? 16 + sm : A;
+                mmx_res_load_v(dst_v, sm, allow_vcache, false);
+                t.rm = (u8)dst_v;
+                emit_sse_core(&t, live);
+                mmx_res_store_v(dst_v, sm, allow_vcache, track_exp);
+                break;
+            }
+            case 0xC4: {
+                int dst_v = allow_vcache ? 16 + dm : A;
+                mmx_res_load_v(dst_v, dm, allow_vcache, false);
+                t.reg = (u8)dst_v;
+                t.imm &= 3;
+                emit_sse_core(&t, live);
+                mmx_res_store_v(dst_v, dm, allow_vcache, track_exp);
+                if (!entered_here)
+                    mmx_res_ensure_entered_post();
+                break;
+            }
+            case 0xC5: {
+                int src_v = allow_vcache ? 16 + sm : B;
+                mmx_res_load_v(src_v, sm, allow_vcache, false);
+                t.rm = (u8)src_v;
+                t.imm &= 3;
+                emit_sse_core(&t, live);
+                wrote_mm = false;
+                break;
+            }
+            case 0xD7: {
+                mmx_res_load_v(B, sm, allow_vcache, true);
+                t.rm = B;
+                emit_sse_core(&t, live);
+                wrote_mm = false;
+                break;
+            }
+            default: {
+                bool is_punpckh = (opc >= 0x68 && opc <= 0x6A);
+                bool is_pack = (opc == 0x63 || opc == 0x67 || opc == 0x6B);
+                bool is_var_shift = (opc == 0xD1 || opc == 0xD2 || opc == 0xD3 ||
+                                     opc == 0xE1 || opc == 0xE2 ||
+                                     opc == 0xF1 || opc == 0xF2 || opc == 0xF3);
+                if (is_punpckh || is_pack) {
+                    int b_reg = B;
+                    if (in->rm_reg) {
+                        mmx_res_load_v(B, sm, allow_vcache, false);
+                    } else {
+                        vldst(3, true, B, addr_prepare(in, 8));
+                    }
+                    mmx_res_load_v(A, dm, allow_vcache, false);
+                    t.reg = A;
+                    t.rm = (u8)b_reg;
+                    t.rm_reg = true;
+                    if (is_punpckh) {
+                        E(0x7F600400u | A << 5 | A);
+                        E(0x7F600400u | b_reg << 5 | b_reg);
+                        t.opc = opc - 8;
+                    } else {
+                        ins_elem(A, 1, b_reg, 0, 8);
+                    }
+                    emit_sse_core(&t, live);
+                    mmx_res_store_v(A, write, allow_vcache, track_exp);
+                } else {
+                    int ckind = (in->rm_reg && dm == sm) ? sse_same_reg_const(opc) : 0;
+                    int a_reg = allow_vcache ? 16 + dm : A;
+                    if (ckind != 0) {
+                        E((ckind == 1 ? 0x0F00E400u : 0x0F07E7E0u) | (u32)a_reg); // movi vd.8b, #0 / #0xff
+                        mmx_res_store_v(a_reg, write, allow_vcache, track_exp);
+                    } else {
+                        int b_reg;
+                        if (in->rm_reg) {
+                            if (is_var_shift) {
+                                mmx_res_load_v(B, sm, allow_vcache, true);
+                                b_reg = B;
+                            } else if (allow_vcache) {
+                                b_reg = 16 + sm;
+                                mmx_res_load_v(b_reg, sm, true, false);
+                            } else {
+                                mmx_res_load_v(B, sm, false, false);
+                                b_reg = B;
+                            }
+                        } else {
+                            // Low MMX unpack reads only the low 32 bits of its source.
+                            int size = opc >= 0x60 && opc <= 0x62 ? 2 : 3;
+                            vldst(size, true, B, addr_prepare(in, 1 << size));
+                            b_reg = B;
+                        }
+                        mmx_res_load_v(a_reg, dm, allow_vcache, false);
+                        t.reg = (u8)a_reg;
+                        t.rm = (u8)b_reg;
+                        t.rm_reg = true;
+                        if (opc == 0x70)
+                            t.pfx = 0xF2;
+                        emit_sse_core(&t, live);
+                        mmx_res_store_v(a_reg, write, allow_vcache, track_exp);
+                    }
+                }
+                if (!entered_here)
+                    mmx_res_ensure_entered_post();
+                break;
+            }
+        }
+        (void)wrote_mm;
+        if (sse_mmx_reset_wired) {
+            sse_mmx_entered = true;
+            sse_mmx_res_mode = true;
+        }
+        return;
+    }
+
+    switch (opc) {
         case 0x6E:
             t.reg = A;
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
             break;
         case 0x7E:
             mm_ldst(true, A, dm);
             t.reg = A;
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
             mmx_enter();
             return;
         case 0x6F:
@@ -1145,10 +1521,6 @@ static void emit_mmx(const Insn *in, int live) {
             break;
         case 0xE7:
         case 0x7F:
-            if (opc == 0xE7 && in->rm_reg) {
-                svc(SVC_UD);
-                return;
-            }
             mm_ldst(true, A, dm);
             if (in->rm_reg) {
                 mm_ldst(false, A, sm);
@@ -1160,39 +1532,34 @@ static void emit_mmx(const Insn *in, int live) {
         case 0x71:
         case 0x72:
         case 0x73:
-            if (opc == 0x73 && ((in->reg & 7) == 3 || (in->reg & 7) == 7)) { // psrldq and pslldq have no MMX form
-                svc(SVC_UD);
-                return;
-            }
             mm_ldst(true, A, sm);
             t.rm = A;
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
             write = sm;
             break;
         case 0xC4:
             mm_ldst(true, A, dm);
             t.reg = A;
             t.imm &= 3;
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
             break;
         case 0xC5:
         case 0xD7:
-            if (!in->rm_reg) {
-                svc(SVC_UD);
-                return;
-            }
             mm_ldst(true, B, sm);
             t.rm = B;
             t.imm &= 3;
-            emit_sse(&t, live); // the destination is a general register
+            emit_sse_core(&t, live); // the destination is a general register
             mmx_enter();
             return;
         default: { // two operands, the second register or memory
             mm_ldst(true, A, dm);
             if (in->rm_reg)
                 mm_ldst(true, B, sm);
-            else
-                vldst(3, true, B, addr_prepare(in, 8));
+            else {
+                // Low MMX unpack reads only the low 32 bits of its source.
+                int size = opc >= 0x60 && opc <= 0x62 ? 2 : 3;
+                vldst(size, true, B, addr_prepare(in, 1 << size));
+            }
             t.reg = A;
             t.rm = B;
             t.rm_reg = true;
@@ -1205,7 +1572,7 @@ static void emit_mmx(const Insn *in, int live) {
             } else if (opc == 0x63 || opc == 0x67 || opc == 0x6B) { // the xmm form packs each register apart: pack them as one
                 ins_elem(A, 1, B, 0, 8);
             }
-            emit_sse(&t, live);
+            emit_sse_core(&t, live);
         }
     }
     mm_ldst(false, A, write);
@@ -1213,22 +1580,20 @@ static void emit_mmx(const Insn *in, int live) {
 }
 
 void emit_sse(const Insn *in, int live) {
-    int opc = in->opc, pfx = in->pfx, d = in->reg;
-    if (tr_aes_mask) {
-        bool is_aes_round = (in->op == OP_SSE && in->sub == 3 && opc >= 0xDC && opc <= 0xDF);
-        if (!is_aes_round) {
-            bool is_xmm_load = (!tr_precise_flags && in->op == OP_SSE && in->sub == 0 && !in->rm_reg &&
-                                (opc == 0x6F || opc == 0x28 || opc == 0x10));
-            if (is_xmm_load) {
-                sse_aes_flush_one(d);
-                for (int r = 0; r < 16; r++)
-                    if ((tr_aes_mask & (1u << r)) && tr_aes_key[r] == d)
-                        sse_aes_flush_one(r);
-            } else {
-                sse_aes_flush_all();
-            }
-        }
+    bool intop = in->op == OP_SSE && in->sub == 0 &&
+                 ((in->opc >= 0x60 && in->opc <= 0x76) || (in->opc >= 0xD1 && in->opc <= 0xFE && in->opc != 0xE6));
+    bool is_mmx = in->op == OP_SSE && in->sub == 0 && in->pfx == 0 &&
+                  (intop || in->opc == 0x77 || in->opc == 0x7E || in->opc == 0x7F || in->opc == 0xC4 || in->opc == 0xC5);
+    if (is_mmx) {
+        emit_mmx(in, live);
+        return;
     }
+    sse_mmx_seq_break();
+    emit_sse_core(in, live);
+}
+
+static void emit_sse_core(const Insn *in, int live) {
+    int opc = in->opc, pfx = in->pfx, d = in->reg;
     if (in->op == OP_SSE && in->sub >= 3) {
         emit_sse41(in, live);
         return;
@@ -1258,6 +1623,14 @@ void emit_sse(const Insn *in, int live) {
     if (intop && pfx != 0x66 && !(opc == 0x6F || opc == 0x70 || opc == 0xD6 || opc == 0xF0)) {
         bad(in, "unsupported prefix on an integer SSE opcode");
         return;
+    }
+    if (in->op == OP_SSE && in->sub == 0 && in->rm_reg && d == in->rm &&
+        (intop || ((opc == 0x55 || opc == 0x57) && (pfx == 0 || pfx == 0x66)))) {
+        int ckind = sse_same_reg_const(opc);
+        if (ckind != 0) {
+            E((ckind == 1 ? 0x6F00E400u : 0x4F07E7E0u) | (u32)d); // movi vd.2d, #0 / vd.16b, #0xff
+            return;
+        }
     }
     switch (opc) {
         case 0x10:
@@ -1372,18 +1745,11 @@ void emit_sse(const Insn *in, int live) {
             }
             bool x = in->sz == 8, isd = pfx == 0xF2;
             int s = src_op(in, isd ? 3 : 2, false);
-            if (!tr_precise_flags) {
-                // Avoid ARMv8.5 FRINT32Z/FRINT32X (which incurs a heavy trap/slowpath under HVF):
-                // CVTT* truncates directly via FCVTZS; CVT* rounds per FPCR.RMode via FRINTI then FCVTZS.
-                if (opc == 0x2C) {
-                    RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, s);
-                } else {
-                    RR((isd ? 0x1E67C000u : 0x1E27C000u), V_S0, s); // frinti
-                    RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, V_S0);
-                }
-                break;
-            }
+            // Always use ARMv8.5 FEAT_FRINTTS (FRINT32Z/X, FRINT64Z/X) + FCVTZS so out-of-range and NaN
+            // always return exact x86 Integer Indefinite (0x80000000 / 0x8000000000000000) even under FAST_FLAGS.
             u32 frint = (opc == 0x2C ? (x ? 0x1E294000u : 0x1E284000u) : (x ? 0x1E29C000u : 0x1E28C000u)) | (isd ? 1u << 22 : 0);
+            if (tr_fpcr_merges_scalar)
+                E(0x6F00E400u | V_S0);
             RR(frint, V_S0, s);
             RR((x ? 0x9E380000u : 0x1E380000u) | (isd ? 1u << 22 : 0), d, V_S0);
             break;
@@ -1533,16 +1899,9 @@ void emit_sse(const Insn *in, int live) {
             int s = src_op(in, 4, true);
             if (pfx == 0)
                 RR(0x4E21D800u, d, s);
-            else if (!tr_precise_flags) {
-                if (pfx == 0xF3) {
-                    RR(0x4EA1B800u, d, s); // fcvtzs .4s
-                } else {
-                    RR(0x6EA19800u, V_S0, s); // frinti .4s
-                    RR(0x4EA1B800u, d, V_S0); // fcvtzs .4s
-                }
-            } else {
+            else {
                 RR(pfx == 0x66 ? 0x6E21E800u : 0x4E21E800u, V_S0, s); // frint32x, frint32z
-                RR(0x4EA1B800u, d, V_S0); // fcvtzs
+                RR(0x4EA1B800u, d, V_S0); // fcvtzs .4s
             }
             break;
         }
@@ -1550,13 +1909,13 @@ void emit_sse(const Insn *in, int live) {
             fp_arith(in, fp_sub);
             break;
         case 0x5D:
-            fp_arith(in, fp_min);
+            fp_minmax(in, false);
             break;
         case 0x5E:
             fp_arith(in, fp_div);
             break;
         case 0x5F:
-            fp_arith(in, fp_max);
+            fp_minmax(in, true);
             break;
         case 0x7C: // haddpd, haddps
         case 0x7D: { // hsubpd, hsubps
@@ -1651,37 +2010,11 @@ void emit_sse(const Insn *in, int live) {
                 bad(in, "pshufw (MMX)");
                 break;
             }
-            int s = src_op(in, 4, true), imm = (int)in->imm;
-            if (pfx == 0x66) {
+            int s = src_op(in, 4, true), imm = (int)in->imm & 0xff;
+            if (pfx == 0x66)
                 emit_lanes32(d, s, s, imm);
-                break;
-            } else {
-                bool hi = pfx == 0xF3;
-                int im = imm & 0xff;
-                if (im == 0xE4) {
-                    vmov(d, s);
-                    break;
-                }
-                if (im == 0x00 || im == 0x55 || im == 0xAA || im == 0xFF) {
-                    int k = (hi ? 4 : 0) + (im & 3);
-                    E(0x4E020400u | (u32)k << 18 | (u32)s << 5 | V_S0); // dup v24.8h, vs.h[k]
-                    ins_elem(V_S0, hi ? 0 : 1, s, hi ? 0 : 1, 8);
-                    vmov(d, V_S0);
-                    break;
-                }
-                if (im == 0x1B || im == 0xB1 || im == 0x4E) {
-                    u32 rev = im == 0x1B ? 0x4E600800u : im == 0xB1 ? 0x6E600800u : 0x4EA00800u;
-                    RR(rev, V_S0, s); // rev64.8h / rev32.8h / rev64.4s
-                    ins_elem(V_S0, hi ? 0 : 1, s, hi ? 0 : 1, 8);
-                    vmov(d, V_S0);
-                    break;
-                }
-                int base = hi ? 4 : 0;
-                ins_elem(V_S0, hi ? 0 : 1, s, hi ? 0 : 1, 8);
-                for (int i = 0; i < 4; i++)
-                    ins_elem(V_S0, base + i, s, base + ((im >> (2 * i)) & 3), 2);
-            }
-            vmov(d, V_S0);
+            else
+                shuffle16(d, s, imm, pfx == 0xF3);
             break;
         }
         case 0x71:
@@ -1833,19 +2166,9 @@ void emit_sse(const Insn *in, int live) {
                 RR(0x4E61D800u, d, V_S0);
             } else if (pfx == 0x66 || pfx == 0xF2) {
                 int s = src_op(in, 4, true);
-                if (!tr_precise_flags) {
-                    if (pfx == 0x66) {
-                        RR(0x4EE1B800u, V_S0, s); // fcvtzs .2d
-                    } else {
-                        RR(0x6EE19800u, V_S0, s); // frinti .2d
-                        RR(0x4EE1B800u, V_S0, V_S0); // fcvtzs .2d
-                    }
-                    RR(0x0EA12800u, d, V_S0); // xtn
-                } else {
-                    RR(pfx == 0x66 ? 0x4E61E800u : 0x6E61E800u, V_S0, s); // frint32z, frint32x
-                    RR(0x4EE1B800u, V_S0, V_S0); // fcvtzs .2d
-                    RR(0x0EA12800u, d, V_S0); // xtn
-                }
+                RR(pfx == 0x66 ? 0x4E61E800u : 0x6E61E800u, V_S0, s); // frint32z, frint32x
+                RR(0x4EE1B800u, V_S0, V_S0); // fcvtzs .2d
+                RR(0x0EA12800u, d, V_S0); // xtn
             } else
                 svc(SVC_UD);
             break;
@@ -2039,8 +2362,6 @@ bool sse_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
         }
     }
 
-    if (tr_aes_mask)
-        sse_aes_flush_all();
     int s = src_op(in0, 4, true); // loads mem into V_MEM first (exact #PF at in0->rip)
     ext_emit_madd_dot_lane128(dst_reg, tmp, s, ones_reg, accum, false);
     *out_consumed = consumed;

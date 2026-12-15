@@ -75,7 +75,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
     if(self.stopped){completion(VIMUSBError(VIMLocalized(@"usbclient.this-virtual-mac-has-stopped", @"This virtual Mac has stopped.")));return;}
     if(self.prepared){completion(nil);return;}
     if(self.preparing){completion(VIMUSBError(VIMLocalized(@"usbclient.usb-helper-setup-is-already-in-progress", @"USB helper setup is already in progress.")));return;}
-    if(!NSBundle.mainBundle.infoDictionary[@"VIMUSBHelperSourceHash"]){completion(VIMUSBError(VIMLocalized(@"usbclient.this-development-build-does-not-include-usb-capture-open-the", @"This development build does not include USB capture. Open the complete Virtual Intel Mac app.")));return;}
+    if(!NSBundle.mainBundle.infoDictionary[@"VIMUSBHelperSourceHash"]){completion(VIMUSBError(VIMLocalized(@"usbclient.this-development-build-does-not-include-usb-capture-open-the", @"This development build does not include USB capture. Open the complete ChimeraVM app.")));return;}
     self.preparing=YES;[self openConnection];
     [self checkWithCompletion:^(BOOL valid){
         if(valid){self.preparing=NO;self.prepared=YES;completion(nil);return;}
@@ -140,7 +140,7 @@ static void InstallUSBHelper(BOOL terminal,void (^completion)(NSError *)) {
                 BOOL compatibility=[device[@"StorageInterface"] boolValue]&&speed>=kIOUSBHostConnectionSpeedSuper;
                 // Preserve SuperSpeed where the guest has xHCI. On earlier
                 // guests, usb-redir adapts the physical BOT packet boundary.
-                BOOL highSpeed=speed==kIOUSBHostConnectionSpeedHigh||(compatibility&&self.useUSB2Storage);
+                BOOL highSpeed=self.useUSB2Only||speed==kIOUSBHostConnectionSpeedHigh||(compatibility&&self.useUSB2Storage);
                 NSString *bus=highSpeed?@"usb.0":@"xhci.0";
                 [control execute:@"device_add" arguments:@{@"driver":@"usb-redir",@"id":identifier,@"bus":bus,@"chardev":character,@"bulk-only":compatibility?@YES:@NO}
                     completion:^(id value,NSError *addError){finish(addError);}];

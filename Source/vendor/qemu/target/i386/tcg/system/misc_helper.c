@@ -20,6 +20,7 @@
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "cpu.h"
+#include "host_freq.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
@@ -158,6 +159,22 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
     }
 }
 
+/* Out-of-line so helper_wrmsr keeps a small stack frame on macOS arm64.
+ * A >=4 KiB local buffer inside helper_wrmsr makes Apple Clang emit a prologue
+ * call to ___chkstk_darwin, clobbering x30 (LR) before GETPC() is evaluated. */
+static G_GNUC_NO_INLINE void write_hv_hypercall_page(hwaddr gpa)
+{
+    static const uint8_t vmcall_stub[4] = { 0x0f, 0x01, 0xc1, 0xc3 };
+    uint8_t page[4096];
+
+    memset(page, 0, sizeof(page));
+    memcpy(page, vmcall_stub, sizeof(vmcall_stub));
+    bql_lock();
+    address_space_write(&address_space_memory, gpa,
+                        MEMTXATTRS_UNSPECIFIED, page, sizeof(page));
+    bql_unlock();
+}
+
 void helper_wrmsr(CPUX86State *env)
 {
     uint64_t val;
@@ -169,6 +186,12 @@ void helper_wrmsr(CPUX86State *env)
         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
 
     switch ((uint32_t)env->regs[R_ECX]) {
+    case MSR_IA32_MPERF:
+        x86_host_freq_write_mperf(env_cpu(env)->cpu_index, val);
+        break;
+    case MSR_IA32_APERF:
+        x86_host_freq_write_aperf(env_cpu(env)->cpu_index, val);
+        break;
     case MSR_IA32_SYSENTER_CS:
         env->sysenter_cs = val & 0xffff;
         break;
@@ -317,6 +340,21 @@ void helper_wrmsr(CPUX86State *env)
     case MSR_IA32_MISC_ENABLE:
         env->msr_ia32_misc_enable = val;
         break;
+    case MSR_IA32_SPEC_CTRL:
+        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL) ||
+            (val & ~0x407ULL)) {
+            goto error;
+        }
+        env->spec_ctrl = val;
+        break;
+    case MSR_IA32_PRED_CMD:
+        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL) ||
+            (val & ~1ULL)) {
+            goto error;
+        }
+        break;
+    case MSR_IA32_ARCH_CAPABILITIES:
+        goto error; /* read-only architectural MSR */
     case MSR_IA32_BNDCFGS:
         /* FIXME: #GP if reserved bits are set.  */
         /* FIXME: Extend highest implemented bit of linear address.  */
@@ -350,14 +388,7 @@ void helper_wrmsr(CPUX86State *env)
             break;
         }
         if (env->msr_hv_guest_os_id && (val & HV_HYPERCALL_ENABLE)) {
-            static const uint8_t vmcall_stub[4] = { 0x0f, 0x01, 0xc1, 0xc3 };
-            uint8_t page[4096];
-            memset(page, 0, sizeof(page));
-            memcpy(page, vmcall_stub, sizeof(vmcall_stub));
-            bql_lock();
-            address_space_write(&address_space_memory, val & ~0xFFFULL,
-                                MEMTXATTRS_UNSPECIFIED, page, sizeof(page));
-            bql_unlock();
+            write_hv_hypercall_page(val & ~0xFFFULL);
             env->msr_hv_hypercall = (val & ~0xFFFULL) | HV_HYPERCALL_ENABLE;
         } else {
             env->msr_hv_hypercall = val & ~(uint64_t)HV_HYPERCALL_ENABLE;
@@ -484,11 +515,24 @@ void helper_rdmsr(CPUX86State *env)
     case MSR_VM_HSAVE_PA:
         val = env->vm_hsave;
         break;
+    case MSR_IA32_MPERF:
+        val = x86_host_freq_read_mperf(env_cpu(env)->cpu_index);
+        break;
+    case MSR_IA32_APERF:
+        val = x86_host_freq_read_aperf(env_cpu(env)->cpu_index);
+        break;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        val = (env->user_tsc_khz == 0) ? x86_host_freq_read_platform_info() : 0;
+        break;
     case MSR_IA32_PERF_STATUS:
-        /* tsc_increment_by_tick */
-        val = 1000ULL;
-        /* CPU multiplier */
-        val |= (((uint64_t)4ULL) << 40);
+        if (env->user_tsc_khz == 0 && x86_host_freq_max_mhz() > 0) {
+            val = x86_host_freq_read_perf_status(env_cpu(env)->cpu_index);
+        } else {
+            /* tsc_increment_by_tick */
+            val = 1000ULL;
+            /* CPU multiplier */
+            val |= (((uint64_t)4ULL) << 40);
+        }
         break;
 #ifdef TARGET_X86_64
     case MSR_LSTAR:
@@ -585,6 +629,18 @@ void helper_rdmsr(CPUX86State *env)
     case MSR_IA32_MISC_ENABLE:
         val = env->msr_ia32_misc_enable;
         break;
+    case MSR_IA32_SPEC_CTRL:
+        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_SPEC_CTRL)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
+        val = env->spec_ctrl;
+        break;
+    case MSR_IA32_ARCH_CAPABILITIES:
+        if (!(env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)) {
+            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+        }
+        val = env->features[FEAT_ARCH_CAPABILITIES];
+        break;
     case MSR_IA32_BNDCFGS:
         val = env->msr_bndcfgs;
         break;
@@ -627,7 +683,9 @@ void helper_rdmsr(CPUX86State *env)
         val = tcg_hv_active(x86_cpu) ? env->msr_hv_tsc : 0;
         break;
     case HV_X64_MSR_TSC_FREQUENCY:
-        val = tcg_hv_active(x86_cpu) ? (env->user_tsc_khz ? (uint64_t)env->user_tsc_khz * 1000ULL : 1000000000ULL) : 0;
+        val = tcg_hv_active(x86_cpu)
+            ? (uint64_t)x86_host_freq_tsc_khz(env->user_tsc_khz) * 1000ULL
+            : 0;
         break;
     case HV_X64_MSR_APIC_FREQUENCY:
         val = tcg_hv_active(x86_cpu) ? 1000000000ULL : 0;

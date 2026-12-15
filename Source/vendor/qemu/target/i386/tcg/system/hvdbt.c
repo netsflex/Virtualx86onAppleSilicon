@@ -20,6 +20,7 @@
 #include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "cpu.h"
+#include "host_freq.h"
 #include "accel/tcg/handoff.h"
 #include "exec/cputlb.h"
 #include "exec/target_page.h"
@@ -30,6 +31,7 @@
 #include "system/reset.h"
 #include "hw/i386/apic.h"
 #include "hw/i386/apic_internal.h"
+#include "hw/i386/vmport.h"
 #include "hw/i386/x86.h"
 #include "system/address-spaces.h"
 #include "system/cpu-timers.h"
@@ -39,6 +41,7 @@
 #include "system/runstate.h"
 #include "system/tcg.h"
 #include "ui/console.h"
+#include "ui/vim-host-bridge.h"
 #include "ui/qemu-pixman.h"
 #include "engine_api.h"
 #include "compat_segments.h"
@@ -49,9 +52,12 @@
 
 #define HIGH_RAM (1ULL << 32)
 /* What the monitor's CR4_OK allows. */
-#define ENGINE_CR4 (CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
-                    CR4_OSXMMEXCPT_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
+#define ENGINE_CR4 (CR4_VME_MASK | CR4_TSD_MASK | CR4_DE_MASK | CR4_PSE_MASK | CR4_PAE_MASK | CR4_MCE_MASK | CR4_PGE_MASK | CR4_PCE_MASK | CR4_OSFXSR_MASK | \
+                    CR4_OSXMMEXCPT_MASK | CR4_UMIP_MASK | CR4_FSGSBASE_MASK | CR4_PCIDE_MASK | CR4_OSXSAVE_MASK | CR4_SMEP_MASK)
 #define OTHER_INTERRUPTS (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI | CPU_INTERRUPT_INIT | CPU_INTERRUPT_SIPI | CPU_INTERRUPT_MCE)
+
+/* As the engine's MAX_VCPUS. */
+#define HVDBT_MAX_CPUS 16
 
 static struct {
     EngineHandle *engine; /* the first vCPU's, which makes the VM and owns what is one for all: RAM notes, device memory */
@@ -72,19 +78,34 @@ static struct {
     int hpet_cal_lock;
     bool hpet_was_enabled;
     int64_t hpet_last_off;
+    /* Shared pointers into VM-wide EngineCtx c0 for EL1 ACPI PM Timer fast read (typically port 0x608). */
+    uint32_t *pmtmr_seq, *pmtmr_port;
+    int64_t *pmtmr_offset_ns;
+    uint64_t *pmtmr_expire_ns, *pmtmr_floor_tick;
+    int pmtmr_cal_lock;
+    bool pmtmr_was_enabled;
+    uint16_t pmtmr_last_port;
+    int64_t pmtmr_last_off;
     bool vmport_present; /* true when QEMU's VMware backdoor device ("vmport") is realized */
+    /* Atomic busy-vCPU bitmask bridging guest compute bursts to host power policy. */
+    uint32_t qos_busy_mask;
+    uint64_t qos_compute_until_ns[HVDBT_MAX_CPUS];
+    uint32_t qos_compute_active;
 } hv;
-
-/* As the engine's MAX_VCPUS. */
-#define HVDBT_MAX_CPUS 16
 
 /* Adaptive TCG fallback lookahead & quota progression (P2 #13). */
 #define HVDBT_FALLBACK_LOOKAHEAD_INSNS   8
-#define HVDBT_FALLBACK_STEP_0            64u
-#define HVDBT_FALLBACK_STEP_1            512u
-#define HVDBT_FALLBACK_STEP_2            4096u
+#define HVDBT_FALLBACK_STEP_0            1u
+#define HVDBT_FALLBACK_STEP_1            32u
+#define HVDBT_FALLBACK_STEP_2            256u
+#define HVDBT_FALLBACK_STEP_3            2048u
+#define HVDBT_FALLBACK_DEFAULT_MAX       2048u
+#define HVDBT_FALLBACK_HARD_MAX          4096u
+#define HVDBT_FALLBACK_LEGACY_QUOTA      65536u
 #define HVDBT_FALLBACK_REPEAT_WINDOW_NS  (20LL * 1000 * 1000) /* 20 ms */
 #define HVDBT_FALLBACK_REPEAT_SLOTS      4
+#define HVDBT_FALLBACK_MODE_MASK \
+    (HF_LMA_MASK | HF_CS64_MASK | HF_CS32_MASK | HF_SS32_MASK)
 
 typedef struct {
     uint64_t rip;
@@ -103,12 +124,24 @@ typedef struct {
     bool fallback_isolated;
     bool fallback_hard_tripped;
     unsigned fallback_left;
-    uint8_t fallback_step; /* 0 -> 64, 1 -> 512, 2 -> 4096 */
+    uint8_t fallback_step; /* 0 -> 1, 1 -> 32, 2 -> 256, 3 -> 2048, 4 -> max(4096) */
     uint8_t fallback_entry_cpl;
     uint64_t fallback_entry_cr3;
+    uint64_t fallback_entry_efer;
+    uint32_t fallback_entry_mode;
     int64_t fallback_last_ext_ns;
     HvFallbackHistEntry fallback_hist[HVDBT_FALLBACK_REPEAT_SLOTS];
     uint8_t fallback_hist_next;
+    /* Per-vCPU TCG fallback & privilege circuit-breaker telemetry (vCPU thread local). */
+    uint64_t stat_fallbacks;
+    uint64_t stat_lookahead_single;
+    uint64_t stat_lookahead_dense;
+    uint64_t stat_lookahead_tight_loop;
+    uint64_t stat_adaptive_stepups;
+    uint64_t stat_priv_circuit_breaks;
+    uint64_t stat_tcg_tb_execs;
+    uint64_t stat_tcg_insns_exec;
+    uint64_t stat_tcg_insns_saved_est;
     bool transition_guard; /* temporary selector/interrupt state, checked at every TB */
     /* Pages TCG wrote since DIRTY_MEMORY_CODE was last cleared for them. Only the vCPU thread touches this. */
     HvdbtWriteSpan written;
@@ -120,17 +153,78 @@ typedef struct {
     /* Per-vCPU shared pointers into EngineCtx for lockless Fast-IPI delivery. */
     uint32_t *fast_host_irr, *fast_irr, *fast_irr_prio, *fast_in_engine;
     uint32_t *fast_apic_active, *fast_apic_id, *fast_apic_ldr, *fast_apic_dfr;
-    /* Dynamic duty-cycle QoS governor state (vCPU thread local). */
-    int64_t qos_win_start_ns;
-    int64_t qos_busy_ns;
-    int64_t qos_hold_until_ns;
-    uint8_t qos_tier; /* 0=unset, 1=UTILITY (E-core), 2=USER_INITIATED (P-core), 3=USER_INTERACTIVE */
+    /* Per-vCPU lockless HC_HLT wait state (ZERO BQL; strict leaf lock). */
+    QemuMutex hlt_lock;
+    QemuCond hlt_cond;
+    bool hlt_init;
+    bool hlt_sleeping;
+    bool hlt_woken;
+    /* Dynamic 3-tier thread-CPU-time QoS governor state (vCPU thread local). */
+    uint64_t qos_win_start_ns;
+    uint64_t qos_win_cpu_ns;
+    uint64_t qos_last_wall_ns;
+    uint64_t qos_last_cpu_ns;
+    uint64_t qos_burst_cpu_ns;
+    uint64_t qos_burst_start_ns;
+    uint64_t qos_hold_until_ns;
+    uint64_t qos_compute_burst_cpu_ns;
+    uint64_t qos_compute_burst_start_ns;
+    uint64_t qos_compute_hold_until_ns;
+    uint8_t qos_tier; /* Logical tier: 0=unset, 1=UTILITY, 2=DEFAULT, 3=USER_INITIATED, 4=USER_INTERACTIVE */
+    uint8_t qos_os_tier; /* Last OS thread QoS tier applied via pthread_set_qos_class_self_np */
 } HvCpu;
 
 static HvCpu hv_cpus[HVDBT_MAX_CPUS];
 #define HV(cs) (&hv_cpus[(cs)->cpu_index])
 
+static bool hvdbt_legacy_tcg_quantum(void)
+{
+    static int cached = -1;
+    int v = qatomic_read(&cached);
+    if (unlikely(v < 0)) {
+        const char *s = getenv("LC_HVDBT_LEGACY_TCG_QUANTUM");
+        v = (s && strcmp(s, "1") == 0) ? 1 : 0;
+        qatomic_set(&cached, v);
+    }
+    return v != 0;
+}
+
+static unsigned hvdbt_max_tcg_quantum(void)
+{
+    static unsigned cached;
+    unsigned v = qatomic_read(&cached);
+    if (unlikely(v == 0)) {
+        v = HVDBT_FALLBACK_DEFAULT_MAX;
+        const char *s = getenv("LC_HVDBT_MAX_TCG_QUANTUM");
+        if (s && s[0]) {
+            char *end = NULL;
+            unsigned long parsed = strtoul(s, &end, 0);
+            if (end != s && parsed > 0) {
+                if (parsed > HVDBT_FALLBACK_HARD_MAX) {
+                    parsed = HVDBT_FALLBACK_HARD_MAX;
+                }
+                v = (unsigned)parsed;
+            }
+        }
+        qatomic_set(&cached, v);
+    }
+    return v;
+}
+
+static bool hvdbt_tcg_stats_enabled(void)
+{
+    static int cached = -1;
+    int v = qatomic_read(&cached);
+    if (unlikely(v < 0)) {
+        const char *s = getenv("LC_HVDBT_TCG_STATS");
+        v = (s && strcmp(s, "1") == 0) ? 1 : 0;
+        qatomic_set(&cached, v);
+    }
+    return v != 0;
+}
+
 static void hvdbt_dump_kernel(CPUState *cs, const char *path);
+static inline void hvdbt_qos_sample_throttled(HvCpu *cpu);
 
 /* Flush any EL1-deferred edge-triggered LAPIC ISR changes (fast-IPI accept or fast-EOI clear) into QEMU's APIC. */
 static inline void hvdbt_sync_eoi_to_apic(CPUState *cs)
@@ -248,8 +342,7 @@ static void hvdbt_hpet_maybe_calibrate(void)
     if (!__atomic_load_n(&hv.hpet_seq, __ATOMIC_ACQUIRE) || !runstate_is_running()) {
         return;
     }
-    if (__atomic_test_and_set(&hv.hpet_cal_lock, __ATOMIC_ACQUIRE)) {
-        return;
+    while (__atomic_test_and_set(&hv.hpet_cal_lock, __ATOMIC_ACQUIRE)) {
     }
     uint64_t now_check = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (__atomic_load_n(hv.hpet_enabled, __ATOMIC_RELAXED) && now_check < *hv.hpet_expire_ns) {
@@ -266,6 +359,9 @@ static void hvdbt_hpet_maybe_calibrate(void)
         uint64_t t_mid = t1 + ((t2 - t1) >> 1);
         int64_t new_off = (int64_t)(tick * 10ULL) - (int64_t)t_mid;
         uint64_t floor_tick = tick;
+        if (*hv.hpet_floor_tick > floor_tick) {
+            floor_tick = *hv.hpet_floor_tick;
+        }
         if (hv.hpet_was_enabled) {
             int64_t prev_ns = (int64_t)t2 + hv.hpet_last_off;
             uint64_t prev_tick = prev_ns > 0 ? (uint64_t)prev_ns / 10ULL : 0ULL;
@@ -289,12 +385,95 @@ static void hvdbt_hpet_maybe_calibrate(void)
 #endif
 }
 
+#define HVDBT_PM_TIMER_FREQ 3579545ULL
+
+static void hvdbt_pmtmr_invalidate(void)
+{
+    if (!__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    while (__atomic_test_and_set(&hv.pmtmr_cal_lock, __ATOMIC_ACQUIRE)) {
+    }
+    uint32_t seq = *hv.pmtmr_seq;
+    __atomic_store_n(hv.pmtmr_seq, seq + 1, __ATOMIC_RELEASE);
+    smp_wmb();
+    __atomic_store_n(hv.pmtmr_port, 0, __ATOMIC_RELAXED);
+    *hv.pmtmr_floor_tick = 0;
+    hv.pmtmr_was_enabled = false;
+    hv.pmtmr_last_port = 0;
+    smp_wmb();
+    __atomic_store_n(hv.pmtmr_seq, seq + 2, __ATOMIC_RELEASE);
+    __atomic_clear(&hv.pmtmr_cal_lock, __ATOMIC_RELEASE);
+}
+
+static bool hvdbt_port_is_acpi_tmr(uint16_t port)
+{
+    RCU_READ_LOCK_GUARD();
+    hwaddr off = 0, len = 4;
+    MemoryRegion *mr = address_space_translate(&address_space_io, port, &off, &len, false,
+                                               MEMTXATTRS_UNSPECIFIED);
+    const char *name = mr ? memory_region_name(mr) : NULL;
+    return name && off == 0 && len >= 4 && strcmp(name, "acpi-tmr") == 0;
+}
+
+static void hvdbt_pmtmr_maybe_calibrate(uint16_t port)
+{
+#ifdef __APPLE__
+    if (!__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE) || !runstate_is_running() ||
+        getenv("LC_HVDBT_NO_FAST_PMTMR")) {
+        return;
+    }
+    while (__atomic_test_and_set(&hv.pmtmr_cal_lock, __ATOMIC_ACQUIRE)) {
+    }
+    uint64_t now_check = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (__atomic_load_n(hv.pmtmr_port, __ATOMIC_RELAXED) == (uint32_t)port &&
+        now_check < *hv.pmtmr_expire_ns) {
+        __atomic_clear(&hv.pmtmr_cal_lock, __ATOMIC_RELEASE);
+        return;
+    }
+    if (runstate_is_running() && hvdbt_port_is_acpi_tmr(port)) {
+        uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        int64_t vns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t t_mid = t1 + ((t2 - t1) >> 1);
+        int64_t new_off = vns - (int64_t)t_mid;
+        uint64_t floor_tick = vns > 0 ? muldiv64((uint64_t)vns, HVDBT_PM_TIMER_FREQ, NANOSECONDS_PER_SECOND) : 0ULL;
+        if (*hv.pmtmr_floor_tick > floor_tick) {
+            floor_tick = *hv.pmtmr_floor_tick;
+        }
+        if (hv.pmtmr_was_enabled && hv.pmtmr_last_port == port) {
+            int64_t prev_ns = (int64_t)t2 + hv.pmtmr_last_off;
+            uint64_t prev_tick = prev_ns > 0
+                                     ? muldiv64((uint64_t)prev_ns, HVDBT_PM_TIMER_FREQ, NANOSECONDS_PER_SECOND)
+                                     : 0ULL;
+            if (prev_tick > floor_tick) {
+                floor_tick = prev_tick;
+            }
+        }
+        uint32_t seq = *hv.pmtmr_seq;
+        __atomic_store_n(hv.pmtmr_seq, seq + 1, __ATOMIC_RELEASE);
+        smp_wmb();
+        *hv.pmtmr_offset_ns = new_off;
+        *hv.pmtmr_expire_ns = t2 + 1000000000ULL;
+        *hv.pmtmr_floor_tick = floor_tick;
+        __atomic_store_n(hv.pmtmr_port, (uint32_t)port, __ATOMIC_RELAXED);
+        hv.pmtmr_was_enabled = true;
+        hv.pmtmr_last_port = port;
+        hv.pmtmr_last_off = new_off;
+        smp_wmb();
+        __atomic_store_n(hv.pmtmr_seq, seq + 2, __ATOMIC_RELEASE);
+    }
+    __atomic_clear(&hv.pmtmr_cal_lock, __ATOMIC_RELEASE);
+#endif
+}
+
 static void hvdbt_vm_state_change(void *opaque, bool running, RunState state)
 {
     (void)opaque;
     (void)state;
     if (!running) {
         hvdbt_hpet_invalidate();
+        hvdbt_pmtmr_invalidate();
     }
 }
 
@@ -454,8 +633,20 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     uint64_t v = 0;
     /* HPET main counter is lockless_io (seqlock in hw/timer/hpet.c): skip BQL and calibrate EL1 fast read. */
     if (((gpa == 0xfed000f0ULL && (size == 4 || size == 8)) || (gpa == 0xfed000f4ULL && size == 4))) {
-        address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
         hvdbt_hpet_maybe_calibrate();
+#ifdef __APPLE__
+        if (__atomic_load_n(&hv.hpet_seq, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(hv.hpet_enabled, __ATOMIC_RELAXED)) {
+            uint64_t tick64 = 0;
+            address_space_read(&address_space_memory, 0xfed000f0ULL, MEMTXATTRS_UNSPECIFIED, &tick64, 8);
+            uint64_t floor_tick = __atomic_load_n(hv.hpet_floor_tick, __ATOMIC_ACQUIRE);
+            if (tick64 < floor_tick) {
+                tick64 = floor_tick;
+            }
+            return gpa == 0xfed000f4ULL ? (tick64 >> 32) : (size == 4 ? (uint32_t)tick64 : tick64);
+        }
+#endif
+        address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
         return v;
     }
     bql_lock();
@@ -464,6 +655,7 @@ static uint64_t hvdbt_mmio_read(void *opaque, uint64_t gpa, unsigned size)
     address_space_read(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
     return v;
 }
 
@@ -471,8 +663,12 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
 {
     CPUState *cs = opaque;
     bool hpet_global = gpa >= 0xfed00000ULL && gpa < 0xfed00100ULL;
+    bool pcie_cfg = gpa >= 0xb0000000ULL && gpa < 0xc0000000ULL;
     if (hpet_global) {
         hvdbt_hpet_invalidate();
+    }
+    if (pcie_cfg) {
+        hvdbt_pmtmr_invalidate();
     }
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
@@ -487,16 +683,40 @@ static void hvdbt_mmio_write(void *opaque, uint64_t gpa, unsigned size, uint64_t
     if (hpet_global) {
         hvdbt_hpet_invalidate();
     }
+    if (pcie_cfg) {
+        hvdbt_pmtmr_invalidate();
+    }
+    hvdbt_qos_sample_throttled(HV(cs));
 }
 
 static uint32_t hvdbt_port_read(void *opaque, uint16_t port, unsigned size)
 {
     uint32_t v = 0;
+    /* ACPI PM Timer ("acpi-tmr", typically 0x608 on Q35 or 0xb008 on PIIX4) is lockless_io: skip BQL and calibrate EL1 fast read. */
+    if (size == 4 && (port == 0x608 || port == 0xb008 || (hv.pmtmr_last_port && port == hv.pmtmr_last_port)) &&
+        hvdbt_port_is_acpi_tmr(port)) {
+        hvdbt_pmtmr_maybe_calibrate(port);
+        address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, 4);
+#ifdef __APPLE__
+        if (__atomic_load_n(&hv.pmtmr_seq, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(hv.pmtmr_port, __ATOMIC_RELAXED) == (uint32_t)port) {
+            uint64_t floor_tick = __atomic_load_n(hv.pmtmr_floor_tick, __ATOMIC_ACQUIRE);
+            uint32_t floor24 = (uint32_t)(floor_tick & 0xffffffu);
+            /* Never return a backwards 24-bit tick relative to the EL1 monotonic floor at the 1s
+             * recalibration edge (e.g., NTP slew between CLOCK_MONOTONIC and CLOCK_UPTIME_RAW). */
+            if (((v - floor24) & 0xffffffu) >= 0x800000u) {
+                v = floor24;
+            }
+        }
+#endif
+        return v;
+    }
     bql_lock();
     hvdbt_sync_eoi_to_apic(opaque);
     address_space_read(&address_space_io, port, MEMTXATTRS_UNSPECIFIED, &v, size);
     hvdbt_after_device(opaque);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
     return v;
 }
 
@@ -558,6 +778,10 @@ static void hvdbt_watch_power_ports(CPUState *cs, uint16_t port, unsigned size, 
 static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_t value)
 {
     CPUState *cs = opaque;
+    bool pci_cfg = (port >= 0xcf8 && port <= 0xcff);
+    if (pci_cfg) {
+        hvdbt_pmtmr_invalidate();
+    }
     hvdbt_watch_power_ports(cs, port, size, value);
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
@@ -568,15 +792,39 @@ static void hvdbt_port_write(void *opaque, uint16_t port, unsigned size, uint32_
     }
     hvdbt_after_device(cs);
     bql_unlock();
+    if (pci_cfg) {
+        hvdbt_pmtmr_invalidate();
+    }
+    hvdbt_qos_sample_throttled(HV(cs));
 }
 
 static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
 {
     CPUState *cs = opaque;
+    CPUX86State *env = cpu_env(cs);
+    switch (msr) {
+    case MSR_IA32_MPERF:
+        *value = x86_host_freq_read_mperf(cs->cpu_index);
+        return true;
+    case MSR_IA32_APERF:
+        *value = x86_host_freq_read_aperf(cs->cpu_index);
+        return true;
+    case 0xce: /* MSR_PLATFORM_INFO */
+        *value = (env->user_tsc_khz == 0) ? x86_host_freq_read_platform_info() : 0;
+        return true;
+    case MSR_IA32_PERF_STATUS:
+        if (env->user_tsc_khz == 0 && x86_host_freq_max_mhz() > 0) {
+            *value = x86_host_freq_read_perf_status(cs->cpu_index);
+        } else {
+            *value = 1000ULL | (((uint64_t)4ULL) << 40);
+        }
+        return true;
+    }
     if (msr >= 0x40000080u && msr <= 0x400000B7u) {
         bql_lock();
         bool ok = x86_hv_synic_msr_read_bql(X86_CPU(cs), msr, value);
         bql_unlock();
+        hvdbt_qos_sample_throttled(HV(cs));
         return ok;
     }
     return false;
@@ -585,12 +833,21 @@ static bool hvdbt_read_msr(void *opaque, uint32_t msr, uint64_t *value)
 static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
 {
     CPUState *cs = opaque;
+    switch (msr) {
+    case MSR_IA32_MPERF:
+        x86_host_freq_write_mperf(cs->cpu_index, value);
+        return true;
+    case MSR_IA32_APERF:
+        x86_host_freq_write_aperf(cs->cpu_index, value);
+        return true;
+    }
     if (msr >= 0x40000080u && msr <= 0x400000B7u) {
         bql_lock();
         hvdbt_sync_eoi_to_apic(cs);
         bool ok = x86_hv_synic_msr_write_bql(X86_CPU(cs), msr, value);
         hvdbt_after_device(cs);
         bql_unlock();
+        hvdbt_qos_sample_throttled(HV(cs));
         return ok;
     }
     return false;
@@ -601,13 +858,15 @@ static bool hvdbt_write_msr(void *opaque, uint32_t msr, uint64_t value)
 
 static int hvdbt_qos_policy(void)
 {
-    static int mode = -1; /* 0=auto, 1=perf, 2=eco */
+    static int mode = -1; /* 0=steady(USER_INITIATED, default/off), 1=perf, 2=eco, 3=adaptive */
     if (unlikely(mode < 0)) {
         const char *s = getenv("LC_HVDBT_QOS");
         if (s && strcmp(s, "perf") == 0) {
             mode = 1;
         } else if (s && strcmp(s, "eco") == 0) {
             mode = 2;
+        } else if (s && strcmp(s, "adaptive") == 0) {
+            mode = 3;
         } else {
             mode = 0;
         }
@@ -615,28 +874,116 @@ static int hvdbt_qos_policy(void)
     return mode;
 }
 
-static void hvdbt_apply_qos_tier(HvCpu *cpu, uint8_t tier)
+static inline uint64_t hvdbt_monotonic_ns(void)
 {
 #ifdef __APPLE__
-    if (cpu->qos_tier == tier) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    int64_t t = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    return t > 0 ? (uint64_t)t : 0ULL;
+#endif
+}
+
+static inline uint64_t hvdbt_thread_cpu_ns(void)
+{
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+#else
+    return hvdbt_monotonic_ns();
+#endif
+}
+
+static void hvdbt_qos_update_compute_state(HvCpu *cpu, bool busy, uint64_t wall_now)
+{
+    int idx = cpu->cs ? cpu->cs->cpu_index : -1;
+    if (idx < 0 || idx >= HVDBT_MAX_CPUS) {
         return;
     }
+    uint32_t bit = 1u << idx;
+    /* Only real compute bursts (>= 2 ms dense CPU or >= 25% 50 ms duty, 1000 ms hold)
+     * exit App Nap; idle timer blips leave occluded VMs in App Nap even when thread
+     * QoS stays steadily at QOS_CLASS_USER_INITIATED. */
+    if (busy) {
+        __atomic_store_n(&hv.qos_compute_until_ns[idx],
+                         wall_now + 1000000000ULL, __ATOMIC_RELEASE);
+        uint32_t old = __atomic_fetch_or(&hv.qos_busy_mask, bit, __ATOMIC_SEQ_CST);
+        if (old == 0 || !__atomic_load_n(&hv.qos_compute_active, __ATOMIC_ACQUIRE)) {
+            if (__atomic_exchange_n(&hv.qos_compute_active, 1u, __ATOMIC_SEQ_CST) == 0u) {
+                qemu_guest_compute_set_active(true);
+            }
+        }
+    } else if (__atomic_load_n(&hv.qos_busy_mask, __ATOMIC_RELAXED) & bit) {
+        __atomic_store_n(&hv.qos_compute_until_ns[idx], 0ULL, __ATOMIC_RELEASE);
+        __atomic_and_fetch(&hv.qos_busy_mask, ~bit, __ATOMIC_SEQ_CST);
+    }
+}
+
+static inline void hvdbt_qos_maybe_release_compute(uint64_t wall_now)
+{
+    if (!__atomic_load_n(&hv.qos_compute_active, __ATOMIC_RELAXED)) {
+        return;
+    }
+    /* Expire any vCPU sitting idle in HC_HLT whose 1000 ms compute hold elapsed. */
+    uint32_t mask = __atomic_load_n(&hv.qos_busy_mask, __ATOMIC_ACQUIRE);
+    while (mask != 0) {
+        int idx = __builtin_ctz(mask);
+        mask &= ~(1u << idx);
+        if (idx < HVDBT_MAX_CPUS &&
+            __atomic_load_n(&hv_cpus[idx].hlt_sleeping, __ATOMIC_ACQUIRE)) {
+            uint64_t until = __atomic_load_n(&hv.qos_compute_until_ns[idx], __ATOMIC_ACQUIRE);
+            if (until != 0 && wall_now >= until &&
+                __atomic_load_n(&hv_cpus[idx].hlt_sleeping, __ATOMIC_SEQ_CST) &&
+                wall_now >= __atomic_load_n(&hv.qos_compute_until_ns[idx], __ATOMIC_SEQ_CST)) {
+                __atomic_and_fetch(&hv.qos_busy_mask, ~(1u << idx), __ATOMIC_SEQ_CST);
+            }
+        }
+    }
+    if (__atomic_load_n(&hv.qos_busy_mask, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_exchange_n(&hv.qos_compute_active, 0u, __ATOMIC_SEQ_CST) == 1u) {
+        /* Dekker re-check against concurrent 0 -> non-zero busy transition. */
+        if (__atomic_load_n(&hv.qos_busy_mask, __ATOMIC_SEQ_CST) != 0) {
+            if (__atomic_exchange_n(&hv.qos_compute_active, 1u, __ATOMIC_SEQ_CST) == 0u) {
+                qemu_guest_compute_set_active(true);
+            }
+        } else {
+            qemu_guest_compute_set_active(false);
+        }
+    }
+}
+
+/* QoS tiers (NEVER QOS_CLASS_BACKGROUND to avoid Darwin BG throttling):
+ *   tier 1: QOS_CLASS_UTILITY          (0x11, E-core placement for eco / adaptive <=12% duty)
+ *   tier 2: QOS_CLASS_DEFAULT          (0x15, adaptive medium load 13%..24% duty)
+ *   tier 3: QOS_CLASS_USER_INITIATED   (0x19, steady default or >=0.5 ms / >=25% adaptive burst)
+ *   tier 4: QOS_CLASS_USER_INTERACTIVE (0x21, explicit LC_HVDBT_QOS=perf only) */
+static void hvdbt_apply_qos_tier(HvCpu *cpu, uint8_t tier)
+{
     cpu->qos_tier = tier;
-    /* Match Parallels prl_vm_app: QOS_CLASS_DEFAULT (0x15) as baseline (steered by
-     * TASK_CATEGORY_POLICY foreground/unfocused state), QOS_CLASS_USER_INITIATED on
-     * active bursts, and QOS_CLASS_UTILITY only when LC_HVDBT_QOS=eco is requested. */
-    qos_class_t cls = QOS_CLASS_DEFAULT;
-    if (tier == 3) {
+#ifdef __APPLE__
+    uint8_t os_tier = tier;
+    int policy = hvdbt_qos_policy();
+    if (policy == 0) {
+        os_tier = 3;
+    } else if (policy == 1) {
+        os_tier = 4;
+    } else if (policy == 2) {
+        os_tier = 1;
+    }
+    if (cpu->qos_os_tier == os_tier) {
+        return;
+    }
+    cpu->qos_os_tier = os_tier;
+    qos_class_t cls = QOS_CLASS_UTILITY;
+    if (os_tier == 4) {
         cls = QOS_CLASS_USER_INTERACTIVE;
-    } else if (tier == 2) {
+    } else if (os_tier == 3) {
         cls = QOS_CLASS_USER_INITIATED;
-    } else if (tier == 4) {
-        cls = QOS_CLASS_UTILITY;
+    } else if (os_tier == 2) {
+        cls = QOS_CLASS_DEFAULT;
     }
     pthread_set_qos_class_self_np(cls, 0);
 #else
     (void)cpu;
-    (void)tier;
 #endif
 }
 
@@ -644,98 +991,232 @@ static void hvdbt_set_qos(CPUState *cs)
 {
     HvCpu *cpu = HV(cs);
     int policy = hvdbt_qos_policy();
-    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    cpu->qos_win_start_ns = now_ns;
-    cpu->qos_busy_ns = 0;
+    uint64_t wall_now = hvdbt_monotonic_ns();
+    uint64_t cpu_now = hvdbt_thread_cpu_ns();
+    cpu->qos_win_start_ns = wall_now;
+    cpu->qos_win_cpu_ns = 0;
+    cpu->qos_last_wall_ns = wall_now;
+    cpu->qos_last_cpu_ns = cpu_now;
+    cpu->qos_burst_cpu_ns = 0;
+    cpu->qos_burst_start_ns = wall_now;
+    cpu->qos_compute_burst_cpu_ns = 0;
+    cpu->qos_compute_burst_start_ns = wall_now;
+    cpu->qos_compute_hold_until_ns = 0;
+    /* Never pin GuestComputeActive at thread init; compute activity tracks real CPU duty. */
+    hvdbt_qos_update_compute_state(cpu, false, wall_now);
     if (policy == 1) {
-        hvdbt_apply_qos_tier(cpu, 3);
-    } else if (policy == 2) {
+        cpu->qos_hold_until_ns = 0;
         hvdbt_apply_qos_tier(cpu, 4);
-    } else if (cs->cpu_index == 0) {
-        cpu->qos_hold_until_ns = now_ns + 2000000000LL;
-        hvdbt_apply_qos_tier(cpu, 2);
-    } else {
+    } else if (policy == 2) {
         cpu->qos_hold_until_ns = 0;
         hvdbt_apply_qos_tier(cpu, 1);
+    } else if (policy == 3) {
+        /* Opt-in adaptive starts all vCPUs at USER_INITIATED with a 2s hold. */
+        cpu->qos_hold_until_ns = wall_now + 2000000000ULL;
+        hvdbt_apply_qos_tier(cpu, 3);
+    } else {
+        cpu->qos_hold_until_ns = 0;
+        hvdbt_apply_qos_tier(cpu, 3);
     }
 }
 
-static inline void hvdbt_update_qos_after_run(HvCpu *cpu, int64_t t_enter, int64_t t_leave)
+/* Measure real thread CPU time (CLOCK_THREAD_CPUTIME_ID) so BQL waits or host preemptions
+ * never falsely promote an idle vCPU or exit App Nap. Burst accumulation requires >= 50%
+ * CPU density so sparse idle timer ticks cannot accumulate into false promotions. */
+static void hvdbt_qos_sample(HvCpu *cpu, bool from_hlt_enter, bool from_hlt_exit)
 {
-    if (hvdbt_qos_policy() != 0) {
+    int policy = hvdbt_qos_policy();
+    (void)from_hlt_exit;
+    uint64_t wall_now = hvdbt_monotonic_ns();
+    uint64_t cpu_now = hvdbt_thread_cpu_ns();
+    if (unlikely(cpu->qos_win_start_ns == 0)) {
+        cpu->qos_win_start_ns = wall_now;
+        cpu->qos_last_wall_ns = wall_now;
+        cpu->qos_last_cpu_ns = cpu_now;
+        cpu->qos_win_cpu_ns = 0;
+        cpu->qos_burst_cpu_ns = 0;
+        cpu->qos_burst_start_ns = wall_now;
+        cpu->qos_compute_burst_cpu_ns = 0;
+        cpu->qos_compute_burst_start_ns = wall_now;
         return;
     }
-    int64_t slice_ns = t_leave > t_enter ? (t_leave - t_enter) : 0;
-    cpu->qos_busy_ns += slice_ns;
 
-    /* Instant upshift on >= 8 ms continuous compute burst; 350 ms hysteresis prevents E/P oscillation
-     * without letting brief 2-5 ms guest background timer/WMI slices wake Super cores. */
-    if (slice_ns >= 8000000LL) {
-        cpu->qos_hold_until_ns = t_leave + 350000000LL;
-        if (cpu->qos_tier < 2) {
-            hvdbt_apply_qos_tier(cpu, 2);
+    uint64_t cpu_dt = cpu_now > cpu->qos_last_cpu_ns ? (cpu_now - cpu->qos_last_cpu_ns) : 0ULL;
+    cpu->qos_last_wall_ns = wall_now;
+    cpu->qos_last_cpu_ns = cpu_now;
+    cpu->qos_win_cpu_ns += cpu_dt;
+
+    /* Compute activity tracking across all modes: assert busy on >= 2 ms dense burst
+     * or >= 25% 50 ms duty (1000 ms hold); clear when idle (< 12% duty or HC_HLT past hold). */
+    if (cpu->qos_compute_burst_cpu_ns == 0) {
+        cpu->qos_compute_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
+    }
+    cpu->qos_compute_burst_cpu_ns += cpu_dt;
+    uint64_t cburst_wall = wall_now > cpu->qos_compute_burst_start_ns
+                           ? (wall_now - cpu->qos_compute_burst_start_ns) : 0ULL;
+    if (cburst_wall > 4000000ULL && cpu->qos_compute_burst_cpu_ns * 2ULL < cburst_wall) {
+        cpu->qos_compute_burst_cpu_ns = cpu_dt;
+        cpu->qos_compute_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
+        cburst_wall = cpu_dt;
+    }
+    if (cpu->qos_compute_burst_cpu_ns >= 2000000ULL &&
+        (cburst_wall <= 4000000ULL || cpu->qos_compute_burst_cpu_ns * 2ULL >= cburst_wall)) {
+        cpu->qos_compute_hold_until_ns = wall_now + 1000000000ULL;
+        hvdbt_qos_update_compute_state(cpu, true, wall_now);
+    } else if (from_hlt_enter && wall_now >= cpu->qos_compute_hold_until_ns) {
+        hvdbt_qos_update_compute_state(cpu, false, wall_now);
+    }
+
+    /* Fixed 0.5 ms dense CPU burst promotion in opt-in adaptive mode only. */
+    if (policy == 3) {
+        if (cpu->qos_burst_cpu_ns == 0) {
+            cpu->qos_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
+        }
+        cpu->qos_burst_cpu_ns += cpu_dt;
+        uint64_t burst_wall = wall_now > cpu->qos_burst_start_ns ? (wall_now - cpu->qos_burst_start_ns) : 0ULL;
+        if (burst_wall > 2000000ULL && cpu->qos_burst_cpu_ns * 2ULL < burst_wall) {
+            cpu->qos_burst_cpu_ns = cpu_dt;
+            cpu->qos_burst_start_ns = wall_now > cpu_dt ? (wall_now - cpu_dt) : wall_now;
+            burst_wall = cpu_dt;
+        }
+        if (cpu->qos_burst_cpu_ns >= 500000ULL &&
+            (burst_wall <= 1000000ULL || cpu->qos_burst_cpu_ns * 2ULL >= burst_wall)) {
+            cpu->qos_hold_until_ns = wall_now + 300000000ULL;
+            if (cpu->qos_tier < 3) {
+                hvdbt_apply_qos_tier(cpu, 3);
+            }
         }
     }
 
-    int64_t win_ns = t_leave - cpu->qos_win_start_ns;
-    if (unlikely(win_ns >= 50000000LL)) {
-        uint64_t pct = (uint64_t)cpu->qos_busy_ns * 100ULL / (uint64_t)win_ns;
-        cpu->qos_win_start_ns = t_leave;
-        cpu->qos_busy_ns = 0;
-        if (pct >= 25) {
-            cpu->qos_hold_until_ns = t_leave + 350000000LL;
-            hvdbt_apply_qos_tier(cpu, 2);
-        } else if (pct <= 12 && t_leave >= cpu->qos_hold_until_ns) {
-            hvdbt_apply_qos_tier(cpu, 1);
+    uint64_t win_ns = wall_now > cpu->qos_win_start_ns ? (wall_now - cpu->qos_win_start_ns) : 0ULL;
+    if (win_ns >= 50000000ULL) {
+        uint64_t pct = (cpu->qos_win_cpu_ns * 100ULL) / win_ns;
+        if (pct > 100ULL) {
+            pct = 100ULL;
         }
+        cpu->qos_win_start_ns = wall_now;
+        cpu->qos_win_cpu_ns = 0;
+        if (pct >= 25ULL) {
+            cpu->qos_compute_hold_until_ns = wall_now + 1000000000ULL;
+            hvdbt_qos_update_compute_state(cpu, true, wall_now);
+            if (policy == 3) {
+                cpu->qos_hold_until_ns = wall_now + 300000000ULL;
+                hvdbt_apply_qos_tier(cpu, 3);
+            }
+        } else {
+            if (pct < 12ULL && wall_now >= cpu->qos_compute_hold_until_ns) {
+                cpu->qos_compute_burst_cpu_ns = 0;
+                cpu->qos_compute_burst_start_ns = wall_now;
+                hvdbt_qos_update_compute_state(cpu, false, wall_now);
+            }
+            if (policy == 3) {
+                cpu->qos_burst_cpu_ns = 0;
+                cpu->qos_burst_start_ns = wall_now;
+                if (pct > 12ULL) {
+                    if (cpu->qos_tier < 2 || wall_now >= cpu->qos_hold_until_ns) {
+                        hvdbt_apply_qos_tier(cpu, 2);
+                    }
+                } else if (wall_now >= cpu->qos_hold_until_ns) {
+                    hvdbt_apply_qos_tier(cpu, 1);
+                }
+            }
+        }
+    }
+    hvdbt_qos_maybe_release_compute(wall_now);
+}
+
+static inline void hvdbt_qos_sample_throttled(HvCpu *cpu)
+{
+    uint64_t wall_now = hvdbt_monotonic_ns();
+    if (wall_now > cpu->qos_last_wall_ns && (wall_now - cpu->qos_last_wall_ns) >= 500000ULL) {
+        hvdbt_qos_sample(cpu, false, false);
     }
 }
 
-static void hvdbt_cpuid(void *opaque, uint32_t leaf,
-                        uint32_t subleaf, uint32_t out[4])
+static void hvdbt_fill_cpuid16(uint32_t out[4])
+{
+    uint32_t base_mhz = 0;
+    uint32_t max_mhz = 0;
+    x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
+    out[0] = base_mhz & 0xffffu;
+    out[1] = max_mhz & 0xffffu;
+    out[2] = max_mhz > 0 ? 100u : 0u;
+    out[3] = 0;
+}
+
+static void hvdbt_cpuid(void *opaque, uint32_t leaf, uint32_t subleaf, uint32_t out[4])
 {
     CPUState *cs = opaque;
     CPUX86State *env = cpu_env(cs);
-    uint32_t native_level = env->cpuid_level;
+    bool custom_tsc = env->user_tsc_khz > 0;
+    bool lma = !!(env->hflags & HF_LMA_MASK);
+    bool pg32 = !custom_tsc && (env->cr[0] & CR0_PG_MASK);
+    uint32_t min_level = custom_tsc ? 0x15u : 0x16u;
+    bool raised_basic = (lma || pg32) && env->cpuid_level < min_level;
+    bool clamped_basic = raised_basic &&
+                         ((leaf > min_level && leaf < 0x40000000u) ||
+                          (leaf >= 0x80000000u && leaf < 0xC0000000u &&
+                           leaf > env->cpuid_xlevel) ||
+                          (leaf >= 0xC0000000u && leaf > env->cpuid_xlevel2));
 
-    /*
-     * HVDBT exposes basic CPUID leaves through at least 0x15.
-     * Do not let QEMU alias newly exposed leaves to its original
-     * maximum basic leaf.
-     */
-    if (leaf > native_level && leaf <= 0x15) {
-        memset(out, 0, 4 * sizeof(uint32_t));
-    } else {
-        cpu_x86_cpuid(env, leaf, subleaf,
-                      &out[0], &out[1], &out[2], &out[3]);
-    }
-
-    if (leaf == 0) {
-        if (out[0] < 0x15) {
-            out[0] = 0x15;
+    /* Intel SDM Vol. 2A: out-of-range basic/extended leaves clamp to the
+     * highest advertised basic leaf (min_level when HVDBT raises CPUID(0).EAX),
+     * while unimplemented leaves within the advertised range read as zero. */
+    if (clamped_basic) {
+        memset(out, 0, 4 * sizeof(*out));
+        if (min_level == 0x16u) {
+            hvdbt_fill_cpuid16(out);
+        } else {
+            x86_host_freq_get_cpuid15(env->user_tsc_khz,
+                                      &out[0], &out[1], &out[2], &out[3]);
         }
-    } else if (leaf == 1) {
-        out[0] = HVDBT_ALDER_VERSION;
-    } else if (leaf == 7 && subleaf == 0) {
-        out[3] &= ~(1u << 15);
-    } else if (leaf == 0x15 &&
-               (out[0] == 0 || out[1] == 0)) {
-        /* Guest TSC frequency: 1 GHz. */
-        out[0] = 1;
-        out[1] = 1;
-        out[2] = 1000000000;
-        out[3] = 0;
-    } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
-        static const char brand[48] =
-            "12th Gen Intel(R) Core(TM) i9-12900K";
-        memcpy(out, brand + (leaf - 0x80000002) * 16, 16);
+        return;
     }
 
+    if (raised_basic && leaf > env->cpuid_level && leaf <= min_level) {
+        memset(out, 0, 4 * sizeof(*out));
+    } else {
+        cpu_x86_cpuid(env, leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
+    }
+    if (lma) {
+        if (leaf == 0) {
+            if (out[0] < min_level) {
+                out[0] = min_level;
+            }
+        } else if (leaf == 1) {
+            out[0] = HVDBT_ALDER_VERSION;
+        } else if (leaf == 6 && !custom_tsc && x86_host_freq_max_mhz() > 0) {
+            out[2] |= CPUID_6_ECX_APERF_MPERF;
+        } else if (leaf == 7 && subleaf == 0) {
+            out[3] &= ~(1u << 15); /* Symmetric multi-core: never advertise Hybrid */
+        } else if (leaf == 0x15 &&
+                   (env->cpuid_level < 0x15 || out[0] == 0 || out[1] == 0)) {
+            x86_host_freq_get_cpuid15(env->user_tsc_khz,
+                                      &out[0], &out[1], &out[2], &out[3]);
+        } else if (leaf == 0x16 && !custom_tsc) {
+            hvdbt_fill_cpuid16(out);
+        } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
+            static const char brand[48] = "12th Gen Intel(R) Core(TM) i9-12900K";
+            memcpy(out, brand + (leaf - 0x80000002) * 16, 16);
+        }
+    } else if (pg32) {
+        if (leaf == 0) {
+            if (out[0] < min_level) {
+                out[0] = min_level;
+            }
+        } else if (leaf == 6 && x86_host_freq_max_mhz() > 0) {
+            out[2] |= CPUID_6_ECX_APERF_MPERF;
+        } else if (leaf == 0x15) {
+            x86_host_freq_get_cpuid15(env->user_tsc_khz,
+                                      &out[0], &out[1], &out[2], &out[3]);
+        } else if (leaf == 0x16) {
+            hvdbt_fill_cpuid16(out);
+        }
+    }
     if (leaf == 0x80000007) {
-        out[3] |= (1u << 8);
+        out[3] |= (1u << 8); /* Invariant TSC: Apple Silicon cntvct_el0 is constant-rate */
     }
 }
-
 
 static bool hvdbt_has_interrupt(void *opaque)
 {
@@ -744,6 +1225,7 @@ static bool hvdbt_has_interrupt(void *opaque)
 
     if (!cpu_test_interrupt(cs, CPU_INTERRUPT_POLL | OTHER_INTERRUPTS)) {
         /* Most interrupts are already latched in CPU_INTERRUPT_HARD; avoid taking BQL just to read it. */
+        hvdbt_qos_sample_throttled(HV(cs));
         return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
     }
     bql_lock();
@@ -757,6 +1239,7 @@ static bool hvdbt_has_interrupt(void *opaque)
     }
     hard = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV(cs));
     return hard;
 }
 
@@ -773,13 +1256,163 @@ static int hvdbt_acknowledge_interrupt(void *opaque)
         hvdbt_mirror_apic_to_ctx(cs);
     }
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV(cs));
     return vector;
 }
 
-/* hlt comes back as a fallback, and the APIC's EOI and ICR are MMIO to QEMU's model. */
+static bool hvdbt_hc_hlt_enabled(void)
+{
+    static int enabled = -1;
+    if (unlikely(enabled < 0)) {
+        const char *s = getenv("LC_HVDBT_HC_HLT");
+        enabled = (!s || strcmp(s, "0") != 0) ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
+static bool hvdbt_legacy32_enabled(void)
+{
+    static int enabled = -1;
+    if (unlikely(enabled < 0)) {
+        const char *s = getenv("LC_HVDBT_32BIT");
+        enabled = (!s || strcmp(s, "0") != 0) ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
+static void hvdbt_hlt_init_cpu(HvCpu *cpu)
+{
+    if (!qatomic_load_acquire(&cpu->hlt_init)) {
+        qemu_mutex_init(&cpu->hlt_lock);
+        qemu_cond_init(&cpu->hlt_cond);
+        cpu->hlt_sleeping = false;
+        cpu->hlt_woken = false;
+        qatomic_store_release(&cpu->hlt_init, true);
+    }
+}
+
+static inline bool hvdbt_has_fast_host_irr(HvCpu *cpu)
+{
+    if (!cpu->fast_host_irr) {
+        return false;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (__atomic_load_n(&cpu->fast_host_irr[i], __ATOMIC_SEQ_CST) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool hvdbt_need_boundary_exit(CPUState *cs)
+{
+    return qatomic_read(&cs->stop) ||
+           qatomic_read(&cs->unplug) ||
+           !cpu_can_run(cs) ||
+           !cpu_work_list_empty(cs) ||
+           cpu_test_interrupt(cs, OTHER_INTERRUPTS | CPU_INTERRUPT_HALT | CPU_INTERRUPT_DEBUG);
+}
+
+/* Dekker-safe lockless-fast-path wake of a vCPU sleeping in hvdbt_wait() (ZERO BQL; strict leaf lock).
+ * Returns true iff the target was still sleeping under hlt_lock when signaled (so HVF kick can be skipped). */
+static bool hvdbt_try_wake_hlt(HvCpu *cpu)
+{
+    smp_mb();
+    if (!qatomic_load_acquire(&cpu->hlt_init) ||
+        !__atomic_load_n(&cpu->hlt_sleeping, __ATOMIC_SEQ_CST)) {
+        return false;
+    }
+    bool was_sleeping = false;
+    qemu_mutex_lock(&cpu->hlt_lock);
+    cpu->hlt_woken = true;
+    if (cpu->hlt_sleeping) {
+        qemu_cond_signal(&cpu->hlt_cond);
+        was_sleeping = true;
+    }
+    qemu_mutex_unlock(&cpu->hlt_lock);
+    return was_sleeping;
+}
+
+/* Lockless per-vCPU HC_HLT sleep (ZERO BQL, ZERO TLB flush, ZERO SIMD save/restore).
+ * Bracketed by cpu_exec_end/cpu_exec_start so QEMU exclusive sections proceed without
+ * waking sleeping vCPUs, and never holds hlt_lock across cpu_exec_{end,start}. */
 static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
 {
-    return false;
+    CPUState *cs = opaque;
+    HvCpu *cpu = HV(cs);
+
+    if (!hvdbt_hc_hlt_enabled()) {
+        return false;
+    }
+
+    hvdbt_qos_sample(cpu, true, false);
+
+    if (hvdbt_need_boundary_exit(cs)) {
+        engine_request_boundary_local(cpu->engine);
+        return true;
+    }
+    if (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL) ||
+        hvdbt_has_fast_host_irr(cpu)) {
+        if (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL)) {
+            engine_set_irq_line(cpu->engine, true);
+        }
+        return true;
+    }
+
+    cpu_exec_end(cs);
+
+    qemu_mutex_lock(&cpu->hlt_lock);
+    if (cpu->fast_in_engine) {
+        __atomic_store_n(cpu->fast_in_engine, 2u, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&cpu->hlt_sleeping, true, __ATOMIC_SEQ_CST);
+
+    bool need_boundary = hvdbt_need_boundary_exit(cs);
+    bool should_wake = need_boundary ||
+                       cpu->hlt_woken ||
+                       cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL) ||
+                       hvdbt_has_fast_host_irr(cpu);
+
+    if (!should_wake) {
+        if (deadline_ns != 0) {
+            if (deadline_ns > 1000ULL) {
+#ifdef __APPLE__
+                uint64_t clamped_ns = MIN(deadline_ns, 3600ULL * 1000000000ULL);
+                struct timespec rel_ts = {
+                    .tv_sec = (time_t)(clamped_ns / 1000000000ULL),
+                    .tv_nsec = (long)(clamped_ns % 1000000000ULL),
+                };
+                pthread_cond_timedwait_relative_np(&cpu->hlt_cond.cond,
+                                                   &cpu->hlt_lock.lock, &rel_ts);
+#else
+                int ms = (int)MIN(MAX((deadline_ns + 999999ULL) / 1000000ULL, 1ULL),
+                                  (uint64_t)INT_MAX);
+                qemu_cond_timedwait(&cpu->hlt_cond, &cpu->hlt_lock, ms);
+#endif
+            }
+        } else {
+            qemu_cond_wait(&cpu->hlt_cond, &cpu->hlt_lock);
+        }
+    }
+
+    __atomic_store_n(&cpu->hlt_sleeping, false, __ATOMIC_SEQ_CST);
+    if (cpu->fast_in_engine) {
+        __atomic_store_n(cpu->fast_in_engine, 1u, __ATOMIC_SEQ_CST);
+    }
+    cpu->hlt_woken = false;
+    qemu_mutex_unlock(&cpu->hlt_lock);
+
+    cpu_exec_start(cs);
+
+    hvdbt_qos_sample(cpu, false, true);
+
+    if (need_boundary || hvdbt_need_boundary_exit(cs)) {
+        engine_request_boundary_local(cpu->engine);
+    }
+    if (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL)) {
+        engine_set_irq_line(cpu->engine, true);
+    }
+    return true;
 }
 
 static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
@@ -799,6 +1432,7 @@ static void hvdbt_apic_eoi(void *opaque, uint8_t vector)
     hvdbt_mirror_apic_to_ctx(cs);
     hvdbt_after_device(cs);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV(cs));
 }
 
 /* The write to the low word, with the high word from the monitor's copy: see hybrid_icr_hi. */
@@ -815,6 +1449,7 @@ static void hvdbt_apic_icr(void *opaque, uint64_t icr)
     address_space_write(&address_space_memory, (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0x300, MEMTXATTRS_UNSPECIFIED, &low, 4);
     hvdbt_after_device(opaque);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV(cs));
 }
 
 static void hvdbt_apic_tpr(void *opaque, uint8_t tpr)
@@ -825,22 +1460,38 @@ static void hvdbt_apic_tpr(void *opaque, uint8_t tpr)
     if (!apic) {
         return;
     }
-    uint8_t new_tpr = tpr & 0xf0;
     /* Only called by monitor.c when lowering TPR unmasks a pending IRR. */
     bql_lock();
     hvdbt_sync_eoi_to_apic(cs);
-    cpu_set_apic_tpr(apic, new_tpr >> 4);
+    if ((apic->apicbase & MSR_IA32_APICBASE_ENABLE) &&
+        !(apic->apicbase & MSR_IA32_APICBASE_EXTD)) {
+        /* Preserve full 8-bit LAPIC TPR (bits 3:0 sub-class used by 32-bit XP halmacpi). */
+        uint32_t val = tpr;
+        address_space_write(&address_space_memory,
+                            (apic->apicbase & MSR_IA32_APICBASE_BASE) + 0x80,
+                            MEMTXATTRS_UNSPECIFIED, &val, 4);
+    } else {
+        cpu_set_apic_tpr(apic, (tpr & 0xf0) >> 4);
+    }
+    if (!cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL)) {
+        engine_set_irq_line(HV(cs)->engine, false);
+    }
     hvdbt_after_device(opaque);
     bql_unlock();
+    hvdbt_qos_sample_throttled(HV(cs));
 }
 
 static void hvdbt_apic_fast_ipi_wake(void *opaque, uint32_t tcg_wake_mask)
 {
-    (void)opaque;
+    if (opaque) {
+        hvdbt_qos_sample_throttled(HV((CPUState *)opaque));
+    }
     if (!tcg_wake_mask) {
         return;
     }
-    bql_lock();
+    /* First pass (ZERO BQL!): wake any target sleeping in HC_HLT (or back running in engine).
+     * Only acquire global BQL for targets genuinely off-engine in TCG (in_engine == false). */
+    uint32_t bql_mask = 0;
     uint32_t m = tcg_wake_mask;
     while (m) {
         int idx = ctz32(m);
@@ -852,9 +1503,30 @@ static void hvdbt_apic_fast_ipi_wake(void *opaque, uint32_t tcg_wake_mask)
         if (!t->cs || !t->engine) {
             continue;
         }
+        if (qatomic_load_acquire(&t->in_engine)) {
+            if (!hvdbt_try_wake_hlt(t)) {
+                /* Target exited HC_HLT back to running; kick HVF to merge apic_host_irr. */
+                engine_kick(t->engine);
+            }
+        } else {
+            bql_mask |= 1u << idx;
+        }
+    }
+    if (!bql_mask) {
+        return;
+    }
+    bql_lock();
+    m = bql_mask;
+    while (m) {
+        int idx = ctz32(m);
+        m &= m - 1u;
+        HvCpu *t = &hv_cpus[idx];
+        if (!t->cs || !t->engine) {
+            continue;
+        }
         if (!qatomic_read(&t->in_engine)) {
             hvdbt_drain_fast_ipi_to_apic(t->cs, false);
-        } else {
+        } else if (!hvdbt_try_wake_hlt(t)) {
             /* Target re-entered HVDBT before we took BQL; wake it in EL1 to merge apic_host_irr. */
             engine_kick(t->engine);
         }
@@ -913,9 +1585,13 @@ static bool hvdbt_read_descriptor(CPUState *cs, uint16_t sel, uint32_t *e, unsig
 {
     CPUX86State *env = cpu_env(cs);
     uint64_t table = sel & 4 ? env->ldt.base : env->gdt.base;
+    uint64_t addr = table + (sel & ~7);
     uint8_t bytes[16];
 
-    if (cpu_memory_rw_debug(cs, table + (sel & ~7), bytes, words * 4, false)) {
+    if (!(env->hflags & HF_LMA_MASK)) {
+        addr = (uint32_t)addr;
+    }
+    if (cpu_memory_rw_debug(cs, addr, bytes, words * 4, false)) {
         return false;
     }
     for (unsigned i = 0; i < words; i++) {
@@ -970,12 +1646,19 @@ static uint32_t hvdbt_seg_bad(CPUX86State *env)
 static void hvdbt_put_state(CPUState *cs)
 {
     CPUX86State *env = cpu_env(cs);
+    bool lma = !!(env->hflags & HF_LMA_MASK);
     /* TCG owns the architectural state here. Every input to engine_set_state
      * is populated below; the engine's internal APIC state stays in place.
      * Don't read the old FPSR and 16 SIMD registers just to overwrite them. */
     EngineX86State s = { 0 };
 
-    memcpy(s.gpr, env->regs, sizeof s.gpr);
+    if (lma) {
+        memcpy(s.gpr, env->regs, sizeof s.gpr);
+    } else {
+        for (int i = 0; i < 8; i++) {
+            s.gpr[i] = (uint32_t)env->regs[i];
+        }
+    }
     {
         APICCommonState *apic = X86_CPU(cs)->apic_state;
         bool mapped = apic && (apic->apicbase & MSR_IA32_APICBASE_ENABLE) && !(apic->apicbase & MSR_IA32_APICBASE_EXTD);
@@ -984,38 +1667,38 @@ static void hvdbt_put_state(CPUState *cs)
         s.hybrid_icr_hi = apic ? apic->icr[1] : 0;
         s.hybrid_tpr = apic ? apic->tpr : 0;
     }
-    s.rip = env->eip;
-    s.rflags = env->eflags; /* cpu_exec_exit made it whole */
-    s.cr0 = env->cr[0];
-    s.cr2 = env->cr[2];
-    s.cr3 = env->cr[3];
-    s.cr4 = env->cr[4];
+    s.rip = lma ? env->eip : (uint32_t)env->eip;
+    s.rflags = lma ? env->eflags : (uint32_t)env->eflags; /* cpu_exec_exit made it whole */
+    s.cr0 = lma ? env->cr[0] : (uint32_t)env->cr[0];
+    s.cr2 = lma ? env->cr[2] : (uint32_t)env->cr[2];
+    s.cr3 = lma ? env->cr[3] : (uint32_t)env->cr[3];
+    s.cr4 = lma ? env->cr[4] : (uint32_t)env->cr[4];
     s.efer = env->efer;
     s.star = env->star;
     s.lstar = env->lstar;
     s.cstar = env->cstar;
     s.sfmask = env->fmask;
-    s.fs_base = env->segs[R_FS].base;
-    s.gs_base = env->segs[R_GS].base;
+    s.fs_base = lma ? env->segs[R_FS].base : (uint32_t)env->segs[R_FS].base;
+    s.gs_base = lma ? env->segs[R_GS].base : (uint32_t)env->segs[R_GS].base;
     s.kernel_gs_base = env->kernelgsbase;
-    s.gdt_base = env->gdt.base;
+    s.gdt_base = lma ? env->gdt.base : (uint32_t)env->gdt.base;
     s.gdt_limit = env->gdt.limit;
-    s.idt_base = env->idt.base;
+    s.idt_base = lma ? env->idt.base : (uint32_t)env->idt.base;
     s.idt_limit = env->idt.limit;
-    s.tss_base = env->tr.base;
+    s.tss_base = lma ? env->tr.base : (uint32_t)env->tr.base;
     s.tss_limit = env->tr.limit;
     for (int i = 0; i < 6; i++) {
         s.sel[i] = env->segs[i].selector; /* the same order: es cs ss ds fs gs */
     }
     s.tr = env->tr.selector;
     s.ldtr = env->ldt.selector;
-    s.ldt_base = env->ldt.base;
+    s.ldt_base = lma ? env->ldt.base : (uint32_t)env->ldt.base;
     s.ldt_limit = env->ldt.limit;
     s.compat = !(env->hflags & HF_CS64_MASK);
     s.seg_bad = hvdbt_seg_bad(env);
     s.sysenter_cs = env->sysenter_cs;
-    s.sysenter_esp = env->sysenter_esp;
-    s.sysenter_eip = env->sysenter_eip;
+    s.sysenter_esp = lma ? env->sysenter_esp : (uint32_t)env->sysenter_esp;
+    s.sysenter_eip = lma ? env->sysenter_eip : (uint32_t)env->sysenter_eip;
     s.cpl = env->hflags & HF_CPL_MASK;
     update_mxcsr_from_sse_status(env);
     s.mxcsr = env->mxcsr;
@@ -1040,6 +1723,9 @@ static void hvdbt_put_state(CPUState *cs)
     s.fds = env->fpds;
     s.fip = env->fpip;
     s.fdp = env->fpdp;
+    for (int i = 0; i < 8; i++) {
+        s.dr[i] = lma ? env->dr[i] : (uint32_t)env->dr[i];
+    }
     engine_set_state(HV(cs)->engine, &s);
     hvdbt_mirror_apic_to_ctx(cs);
     {
@@ -1047,10 +1733,13 @@ static void hvdbt_put_state(CPUState *cs)
         engine_set_platform_msrs(HV(cs)->engine,
                                  apic ? cpu_get_apic_base(apic) : 0,
                                  cpu_x86_get_msr_core_thread_count(X86_CPU(cs)));
+        uint64_t arch_cap = (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES)
+                            ? env->features[FEAT_ARCH_CAPABILITIES] : 0;
+        engine_set_spec_msrs(HV(cs)->engine, arch_cap, env->spec_ctrl);
     }
 
     /* The TSC is the same clock on both sides, cpu_get_tsc's steps with cpu_get_tsc's offsets. */
-    uint32_t khz = env->user_tsc_khz;
+    uint32_t khz = x86_host_freq_tsc_khz(env->user_tsc_khz);
     uint64_t num = khz > 1000000 ? khz - 1000000 : 0, den = 1000000, g = den;
     for (uint64_t r = num; r; ) { /* gcd: keeps ns * num in range, and 1.2 GHz is exactly floor(ns / 5), as cpu_get_tsc has it */
         uint64_t next = g % r;
@@ -1072,58 +1761,74 @@ static void hvdbt_get_state(CPUState *cs)
     hvdbt_sync_eoi_to_apic(cs);
     hvdbt_drain_fast_ipi_to_apic(cs, true);
     engine_get_state(HV(cs)->engine, &s);
-    memcpy(env->regs, s.gpr, sizeof s.gpr);
+    bool lma = !!(s.efer & MSR_EFER_LMA);
+    if (lma) {
+        memcpy(env->regs, s.gpr, sizeof s.gpr);
+    } else {
+        for (int i = 0; i < 8; i++) {
+            env->regs[i] = (uint32_t)s.gpr[i];
+        }
+    }
     if (X86_CPU(cs)->apic_state) { /* TCG may be the one to read them next, or to finish an IPI begun here */
         X86_CPU(cs)->apic_state->icr[0] = s.hybrid_icr_lo;
         X86_CPU(cs)->apic_state->icr[1] = s.hybrid_icr_hi;
         X86_CPU(cs)->apic_state->tpr = s.hybrid_tpr;
     }
-    env->eip = s.rip;
-    env->eflags = s.rflags; /* cpu_exec_enter splits it again */
-    env->cr[0] = s.cr0;
-    env->cr[2] = s.cr2;
-    env->cr[3] = s.cr3;
+    env->eip = lma ? s.rip : (uint32_t)s.rip;
+    env->eflags = lma ? s.rflags : (uint32_t)s.rflags; /* cpu_exec_enter splits it again */
+    env->cr[0] = lma ? s.cr0 : (uint32_t)s.cr0;
+    env->cr[2] = lma ? s.cr2 : (uint32_t)s.cr2;
+    env->cr[3] = lma ? s.cr3 : (uint32_t)s.cr3;
     cpu_x86_update_cr4(env, s.cr4);
-    env->efer = s.efer | MSR_EFER_LMA;
+    env->efer = s.efer;
     env->star = s.star;
     env->lstar = s.lstar;
     env->cstar = s.cstar;
     env->fmask = s.sfmask;
     env->sysenter_cs = s.sysenter_cs;
-    env->sysenter_esp = s.sysenter_esp;
-    env->sysenter_eip = s.sysenter_eip;
+    env->sysenter_esp = lma ? s.sysenter_esp : (uint32_t)s.sysenter_esp;
+    env->sysenter_eip = lma ? s.sysenter_eip : (uint32_t)s.sysenter_eip;
     env->kernelgsbase = s.kernel_gs_base;
-    env->gdt.base = s.gdt_base;
+    if (env->features[FEAT_7_0_EDX] & CPUID_7_0_EDX_ARCH_CAPABILITIES) {
+        env->spec_ctrl = engine_get_spec_ctrl(HV(cs)->engine);
+    }
+    env->gdt.base = lma ? s.gdt_base : (uint32_t)s.gdt_base;
     env->gdt.limit = s.gdt_limit;
-    env->idt.base = s.idt_base;
+    env->idt.base = lma ? s.idt_base : (uint32_t)s.idt_base;
     env->idt.limit = s.idt_limit;
-    env->hflags |= HF_LMA_MASK; /* for the page walks below */
+    if (lma) {
+        env->hflags |= HF_LMA_MASK; /* for the page walks below */
+    } else {
+        env->hflags &= ~HF_LMA_MASK;
+    }
 
     if (env->tr.selector != s.tr) {
         env->tr.selector = s.tr;
         env->tr.flags = DESC_P_MASK | (11 << DESC_TYPE_SHIFT);
     }
-    env->tr.base = s.tss_base;
+    env->tr.base = lma ? s.tss_base : (uint32_t)s.tss_base;
     env->tr.limit = s.tss_limit;
     if (env->ldt.selector != s.ldtr) { /* the monitor's lldt keeps only the selector */
         uint32_t e[4] = { 0, 0, 0, 0 };
         if (s.ldtr & ~3) {
-            hvdbt_read_descriptor(cs, s.ldtr & ~4, e, 4);
+            hvdbt_read_descriptor(cs, s.ldtr & ~4, e, lma ? 4 : 2);
         }
-        cpu_x86_load_seg_cache(env, R_LDTR, s.ldtr, hvdbt_desc_base(e) | ((uint64_t)e[2] << 32), hvdbt_desc_limit(e), e[1]);
+        uint64_t ldt_base = hvdbt_desc_base(e) | (lma ? ((uint64_t)e[2] << 32) : 0);
+        cpu_x86_load_seg_cache(env, R_LDTR, s.ldtr, ldt_base, hvdbt_desc_limit(e), e[1]);
     }
-    env->ldt.base = s.ldt_base;
+    env->ldt.base = lma ? s.ldt_base : (uint32_t)s.ldt_base;
     env->ldt.limit = s.ldt_limit;
     for (int i = 0; i < 6; i++) {
         hvdbt_load_segment(cs, i, s.sel[i], s.cpl);
     }
     /* sysenter and sysexit take these from the instruction, whatever the table says of the selector. */
-    env->segs[R_CS].flags = (env->segs[R_CS].flags & ~(DESC_L_MASK | DESC_B_MASK)) | (s.compat ? DESC_B_MASK : DESC_L_MASK);
-    if (s.compat) {
+    bool cs32 = s.compat || !lma;
+    env->segs[R_CS].flags = (env->segs[R_CS].flags & ~(DESC_L_MASK | DESC_B_MASK)) | (cs32 ? DESC_B_MASK : DESC_L_MASK);
+    if (cs32) {
         env->segs[R_SS].flags |= DESC_B_MASK;
     }
-    env->segs[R_FS].base = s.fs_base;
-    env->segs[R_GS].base = s.gs_base;
+    env->segs[R_FS].base = lma ? s.fs_base : (uint32_t)s.fs_base;
+    env->segs[R_GS].base = lma ? s.gs_base : (uint32_t)s.gs_base;
     x86_update_hflags(env);
     env->hflags = (env->hflags & ~HF_INHIBIT_IRQ_MASK) |
         (s.irq_shadow ? HF_INHIBIT_IRQ_MASK : 0);
@@ -1149,6 +1854,29 @@ static void hvdbt_get_state(CPUState *cs)
     env->fpds = s.fds;
     env->fpip = s.fip;
     env->fpdp = s.fdp;
+    {
+        bool dr_addr_changed = false;
+        for (int i = 0; i < 4; i++) {
+            target_ulong nv = lma ? s.dr[i] : (uint32_t)s.dr[i];
+            if (env->dr[i] != nv) {
+                env->dr[i] = nv;
+                dr_addr_changed = true;
+            }
+        }
+        env->dr[4] = lma ? s.dr[4] : (uint32_t)s.dr[4];
+        env->dr[5] = lma ? s.dr[5] : (uint32_t)s.dr[5];
+        env->dr[6] = (uint32_t)s.dr[6] | DR6_FIXED_1;
+        uint32_t new_dr7 = (uint32_t)s.dr[7] | DR7_FIXED_1;
+        if ((uint32_t)env->dr[7] != new_dr7) {
+            if (dr_addr_changed && (env->dr[7] & 0xff)) {
+                cpu_x86_update_dr7(env, (uint32_t)(env->dr[7] & ~0xffu));
+            }
+            cpu_x86_update_dr7(env, new_dr7);
+        } else if (dr_addr_changed && (new_dr7 & 0xff)) {
+            cpu_x86_update_dr7(env, new_dr7 & ~0xffu);
+            cpu_x86_update_dr7(env, new_dr7);
+        }
+    }
     /* shortcut: a whole TLB flush at every return to TCG, since guest tables changed unseen. Measure before narrowing it. */
     tlb_flush(cs);
 }
@@ -1201,6 +1929,12 @@ static void hvdbt_sync_tlb_flush(CPUState *cs)
         }
     }
     if (cpu->fallback_quantum) {
+        if (!hvdbt_legacy_tcg_quantum() && cpu->fallback_left > 0) {
+            cpu->stat_priv_circuit_breaks++;
+            if (cpu->fallback_left > 1) {
+                cpu->stat_tcg_insns_saved_est += cpu->fallback_left;
+            }
+        }
         cpu->fallback_left = 0;
         cpu->fallback_step = 0;
         cpu->fallback_last_ext_ns = 0;
@@ -1240,8 +1974,52 @@ static bool hvdbt_mark_device(Int128 start, Int128 len, const MemoryRegion *mr, 
     return false;
 }
 
+static void hvdbt_log_tcg_stats(void)
+{
+    static int dumped;
+    if (__atomic_exchange_n(&dumped, 1, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    const char *tally = getenv("LC_HVDBT_TALLY");
+    bool log_stderr = hvdbt_tcg_stats_enabled();
+    if (!tally && !log_stderr) {
+        return;
+    }
+    uint64_t fallbacks = 0, single = 0, dense = 0, tight = 0;
+    uint64_t stepups = 0, breaks = 0, tbs = 0, insns = 0, saved = 0;
+    for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
+        fallbacks += hv_cpus[i].stat_fallbacks;
+        single += hv_cpus[i].stat_lookahead_single;
+        dense += hv_cpus[i].stat_lookahead_dense;
+        tight += hv_cpus[i].stat_lookahead_tight_loop;
+        stepups += hv_cpus[i].stat_adaptive_stepups;
+        breaks += hv_cpus[i].stat_priv_circuit_breaks;
+        tbs += hv_cpus[i].stat_tcg_tb_execs;
+        insns += hv_cpus[i].stat_tcg_insns_exec;
+        saved += hv_cpus[i].stat_tcg_insns_saved_est;
+    }
+    char line[384];
+    snprintf(line, sizeof(line),
+             "tcg_fallback_stats legacy=%d max_quantum=%u fallbacks=%" PRIu64
+             " lookahead_single=%" PRIu64 " lookahead_dense=%" PRIu64
+             " lookahead_tight_loop=%" PRIu64 " adaptive_stepups=%" PRIu64
+             " priv_circuit_breaks=%" PRIu64 " tcg_tb_execs=%" PRIu64
+             " tcg_insns_exec=%" PRIu64 " tcg_insns_saved_est=%" PRIu64,
+             hvdbt_legacy_tcg_quantum() ? 1 : 0,
+             hvdbt_max_tcg_quantum(),
+             fallbacks, single, dense, tight, stepups, breaks, tbs, insns, saved);
+    if (tally && hv.engine) {
+        engine_tally_note(hv.engine, line);
+    }
+    if (log_stderr) {
+        fprintf(stderr, "hvdbt: %s\n", line);
+        fflush(stderr);
+    }
+}
+
 static void hvdbt_write_tally_at_exit(void)
 {
+    hvdbt_log_tcg_stats();
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
         if (hv_cpus[i].engine) {
             engine_tally_write(hv_cpus[i].engine);
@@ -1306,9 +2084,18 @@ static bool hvdbt_vga_bar_ready(void)
 static void hvdbt_reset(void *opaque)
 {
     hvdbt_hpet_invalidate();
+    hvdbt_pmtmr_invalidate();
     engine_forget_all(hv.engine);
     hv.vga_bar_ready = false;
+    __atomic_store_n(&hv.qos_busy_mask, 0u, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&hv.qos_compute_active, 0u, __ATOMIC_SEQ_CST) == 1u) {
+        qemu_guest_compute_set_active(false);
+    }
     for (int i = 0; i < HVDBT_MAX_CPUS; i++) {
+        __atomic_store_n(&hv.qos_compute_until_ns[i], 0ULL, __ATOMIC_RELEASE);
+        hv_cpus[i].qos_compute_burst_cpu_ns = 0;
+        hv_cpus[i].qos_compute_burst_start_ns = 0;
+        hv_cpus[i].qos_compute_hold_until_ns = 0;
         hv_cpus[i].until_kernel = true;
         hv_cpus[i].protect_all = true;
         hv_cpus[i].fallback_quantum = false;
@@ -1318,10 +2105,14 @@ static void hvdbt_reset(void *opaque)
         hv_cpus[i].fallback_step = 0;
         hv_cpus[i].fallback_entry_cpl = 0;
         hv_cpus[i].fallback_entry_cr3 = 0;
+        hv_cpus[i].fallback_entry_efer = 0;
+        hv_cpus[i].fallback_entry_mode = 0;
         hv_cpus[i].fallback_last_ext_ns = 0;
         memset(hv_cpus[i].fallback_hist, 0, sizeof(hv_cpus[i].fallback_hist));
         hv_cpus[i].fallback_hist_next = 0;
         hv_cpus[i].transition_guard = false;
+        hv_cpus[i].hlt_sleeping = false;
+        hv_cpus[i].hlt_woken = false;
         if (hv_cpus[i].fast_in_engine) {
             __atomic_store_n(hv_cpus[i].fast_in_engine, 0u, __ATOMIC_SEQ_CST);
         }
@@ -1337,11 +2128,22 @@ static void hvdbt_reset(void *opaque)
         if (hv_cpus[i].fast_irr) {
             memset(hv_cpus[i].fast_irr, 0, 8 * sizeof(uint32_t));
         }
+        if (hv_cpus[i].cs) {
+            APICCommonState *apic = X86_CPU(hv_cpus[i].cs)->apic_state;
+            if (apic && apic->hvdbt_tpr) {
+                qatomic_set(apic->hvdbt_tpr, 0);
+            }
+            if (apic && apic->hvdbt_irr_prio) {
+                qatomic_set(apic->hvdbt_irr_prio, 0);
+            }
+        }
     }
 }
 
 static bool hvdbt_create(CPUState *cs)
 {
+    HV(cs)->cs = cs;
+    hvdbt_hlt_init_cpu(HV(cs));
     hvdbt_set_qos(cs);
     MachineState *ms = current_machine;
     X86MachineState *x86ms = X86_MACHINE(ms);
@@ -1394,6 +2196,12 @@ static bool hvdbt_create(CPUState *cs)
                               &hv.hpet_expire_ns, &hv.hpet_floor_tick);
         __atomic_store_n(&hv.hpet_seq, seq, __ATOMIC_RELEASE);
     }
+    {
+        uint32_t *seq = NULL;
+        engine_pmtmr_fast_ptrs(engine, &seq, &hv.pmtmr_port, &hv.pmtmr_offset_ns,
+                               &hv.pmtmr_expire_ns, &hv.pmtmr_floor_tick);
+        __atomic_store_n(&hv.pmtmr_seq, seq, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&hv.engine, engine, __ATOMIC_RELEASE);
     if (!getenv("LC_HVDBT_NO_DIRECT")) {
         BQL_LOCK_GUARD();
@@ -1401,6 +2209,8 @@ static bool hvdbt_create(CPUState *cs)
     }
     if (tally) {
         engine_tally_start(engine, tally);
+    }
+    if (tally || hvdbt_tcg_stats_enabled()) {
         atexit(hvdbt_write_tally_at_exit);
     }
     hvdbt_find_kernel(cs);
@@ -1427,6 +2237,8 @@ static bool hvdbt_create(CPUState *cs)
 /* Another vCPU joins the VM on its own thread, as HVF requires. The first made it and said how many there would be. */
 static bool hvdbt_create_secondary(CPUState *cs)
 {
+    HV(cs)->cs = cs;
+    hvdbt_hlt_init_cpu(HV(cs));
     hvdbt_set_qos(cs);
     const char *tally = getenv("LC_HVDBT_TALLY");
     EngineMachineOps ops;
@@ -1460,6 +2272,34 @@ static bool hvdbt_create_secondary(CPUState *cs)
     return true;
 }
 
+static bool hvdbt_has_active_debugger(CPUState *cs)
+{
+    CPUX86State *env = cpu_env(cs);
+    if (cpu_single_stepping(cs) || !QTAILQ_EMPTY(&cs->watchpoints) ||
+        (env->hflags & HF_IOBPT_MASK)) {
+        return true;
+    }
+    if (QTAILQ_EMPTY(&cs->breakpoints)) {
+        return false;
+    }
+    bool lma = !!(env->hflags & HF_LMA_MASK);
+    CPUBreakpoint *bp;
+    QTAILQ_FOREACH(bp, &cs->breakpoints, entry) {
+        if (!(bp->flags & BP_CPU)) {
+            return true; /* GDB or non-CPU breakpoint always stays on TCG */
+        }
+        /* Guest DR0..3 execution breakpoint: only refuse HVDBT if the target page
+         * is mapped in the current page tables (Windows XP WPA sets DR7=0x555 with
+         * unmapped null-page values in DR0..3). */
+        vaddr va = lma ? bp->pc : (uint32_t)bp->pc;
+        TranslateForDebugResult page;
+        if (cpu_translate_for_debug(cs, va & TARGET_PAGE_MASK, &page)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
 {
     /* Do not mix extra untracked TCG CPUs with the bounded engine arrays. */
@@ -1475,9 +2315,17 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
     }
     /*
      * Firmware early PCI enumeration runs on TCG. Once vga.vram is mapped at its PCI BAR (TianoCore ready),
-     * allow early 64-bit handoff so UEFI boot loaders (bootmgfw.efi / winload.efi WIM decompression) run accelerated.
+     * allow early 64-bit handoff (bootmgfw.efi / winload.efi). For legacy 32-bit protected mode (Windows XP),
+     * wait for high-half kernel entry (>= 0x80000000) so NTLDR/SETUPLDR's BIOS INT 13h real-mode switching
+     * stays in TCG instead of thrashing HVDBT<->TCG; once handed off, 32-bit user space runs in HVDBT too.
      */
-    bool early_ready = (int64_t)pc < 0 || ((flags & HF_CS64_MASK) && hvdbt_vga_bar_ready());
+    bool legacy32_enabled = hvdbt_legacy32_enabled();
+    bool legacy32_paged = !(flags & HF_LMA_MASK) &&
+                          (env->cr[0] & CR0_PE_MASK) &&
+                          (env->cr[0] & CR0_PG_MASK);
+    bool early_ready = (int64_t)pc < 0 ||
+                       ((flags & HF_CS64_MASK) && hvdbt_vga_bar_ready()) ||
+                       (legacy32_enabled && legacy32_paged && (uint32_t)pc >= 0x80000000u);
     if (!cpu->engine && (!early_ready || (cs->cpu_index && !__atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE)))) {
         cpu->tcg_ran = true;
         return false;
@@ -1504,15 +2352,20 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         guarded_transition = true;
     } else if (!(flags & HF_CS64_MASK)) {
         const SegmentCache *cseg = &env->segs[R_CS], *sseg = &env->segs[R_SS];
-        if (!(flags & HF_LMA_MASK)) {
+        if (!(flags & HF_LMA_MASK) && !legacy32_enabled) {
             snprintf(why, sizeof why, "refused: not in long mode");
+        } else if (!(flags & HF_LMA_MASK) &&
+                   (!(env->cr[0] & CR0_PE_MASK) || !(env->cr[0] & CR0_PG_MASK))) {
+            snprintf(why, sizeof why, "refused: unpaged or real mode");
+        } else if ((flags & VM_MASK) || (env->eflags & VM_MASK)) {
+            snprintf(why, sizeof why, "refused: VM86 mode");
         } else if (!(flags & HF_CS32_MASK) || !(flags & HF_SS32_MASK)) {
             snprintf(why, sizeof why, "refused: 16-bit code or stack");
             guarded_transition = (flags & HF_CS32_MASK) && !(flags & HF_CPL_MASK);
         } else if ((flags & HF_CPL_MASK) != 0 && (flags & HF_CPL_MASK) != 3) {
             snprintf(why, sizeof why, "refused: compatibility mode in ring 1 or 2");
         } else if (cseg->base || cseg->limit != 0xffffffff || sseg->base || sseg->limit != 0xffffffff || (sseg->flags & DESC_E_MASK) ||
-                   engine_compat_segments_bad(hvdbt_seg_bad(env),flags & HF_CPL_MASK)) {
+                   engine_compat_segments_bad(hvdbt_seg_bad(env), flags & HF_CPL_MASK)) {
             snprintf(why, sizeof why, "refused: compatibility mode, non-flat segments");
             guarded_transition = true;
         }
@@ -1527,7 +2380,7 @@ static bool hvdbt_want_engine(CPUState *cs, vaddr pc, uint32_t flags)
         snprintf(why, sizeof why, "refused: CR4 bits 0x%" PRIx64, (uint64_t)env->cr[4] & ~ENGINE_CR4);
     } else if ((env->mxcsr & 0x1F80) != 0x1F80) {
         snprintf(why, sizeof why, "refused: unmasked SSE exceptions");
-    } else if (!QTAILQ_EMPTY(&cs->breakpoints) || cpu_single_stepping(cs)) {
+    } else if (hvdbt_has_active_debugger(cs)) {
         snprintf(why, sizeof why, "refused: debugger attached");
     }
     ok = !why[0];
@@ -1566,22 +2419,31 @@ static void hvdbt_finish(CPUState *cs)
 
 static unsigned hvdbt_adaptive_quota(uint8_t step)
 {
-    static const unsigned quotas[3] = {
+    static const unsigned quotas[5] = {
         HVDBT_FALLBACK_STEP_0,
         HVDBT_FALLBACK_STEP_1,
         HVDBT_FALLBACK_STEP_2,
+        HVDBT_FALLBACK_STEP_3,
+        HVDBT_FALLBACK_HARD_MAX,
     };
-    return quotas[step < 3 ? step : 2];
+    unsigned max_q = hvdbt_max_tcg_quantum();
+    unsigned q = quotas[step < 5 ? step : 4];
+    return MIN(q, max_q);
 }
 
 /* Side-effect-free read of guest instruction bytes across up to two RAM pages. */
 static size_t hvdbt_read_guest_code(CPUState *cs, vaddr pc, uint8_t *out, size_t max_len)
 {
+    if (!current_machine || !current_machine->ram || hv.ram_bytes == 0) {
+        return 0;
+    }
+    CPUX86State *env = cpu_env(cs);
+    bool lma = !!(env->hflags & HF_LMA_MASK);
     uint8_t *ram = memory_region_get_ram_ptr(current_machine->ram);
     size_t got = 0;
 
     while (got < max_len) {
-        vaddr va = pc + got;
+        vaddr va = lma ? (pc + got) : (uint32_t)(pc + got);
         TranslateForDebugResult page;
         if (!cpu_translate_for_debug(cs, va & TARGET_PAGE_MASK, &page)) {
             break;
@@ -1613,11 +2475,17 @@ static size_t hvdbt_read_guest_code(CPUState *cs, vaddr pc, uint8_t *out, size_t
  * (syscall/sysenter/sysret/sysexit/int/iret/CR3 switch). */
 static void hvdbt_trip_fallback(CPUState *cs)
 {
-    if (cs->cpu_index >= HVDBT_MAX_CPUS) {
+    if (cs->cpu_index >= HVDBT_MAX_CPUS || hvdbt_legacy_tcg_quantum()) {
         return;
     }
     HvCpu *cpu = HV(cs);
     if (cpu->fallback_quantum) {
+        if (cpu->fallback_left > 0) {
+            cpu->stat_priv_circuit_breaks++;
+            if (cpu->fallback_left > 1) {
+                cpu->stat_tcg_insns_saved_est += cpu->fallback_left;
+            }
+        }
         cpu->fallback_left = 0;
         cpu->fallback_step = 0;
         cpu->fallback_last_ext_ns = 0;
@@ -1627,8 +2495,8 @@ static void hvdbt_trip_fallback(CPUState *cs)
 
 /* Keep the soft TLB and compiled blocks while TCG owns dense unimplemented work.
  * Every block remains guarded and unchained, even across exceptions or a
- * temporary state the engine cannot accept. Privilege/CR3 boundaries hard-trip
- * any extended quota immediately back to HVDBT. */
+ * temporary state the engine cannot accept. Privilege/CR3/EFER/mode boundaries
+ * hard-trip any extended quota immediately back to HVDBT. */
 static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
                                    uint32_t cflags, bool exact, bool *handoff)
 {
@@ -1639,26 +2507,38 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
     if (!cpu->fallback_quantum && !cpu->transition_guard) {
         return cflags;
     }
-    if (cpu->fallback_quantum && cpu->fallback_left > 0 && !exact) {
+    bool legacy = hvdbt_legacy_tcg_quantum();
+    bool tripped_now = false;
+    if (!legacy && cpu->fallback_quantum && cpu->fallback_left > 0 && !exact) {
         CPUX86State *env = cpu_env(cs);
+        uint64_t cur_cr3 = (flags & HF_LMA_MASK) ? env->cr[3] : (uint32_t)env->cr[3];
+        uint8_t cur_cpl = (uint8_t)(flags & HF_CPL_MASK);
+        uint32_t cur_mode = flags & HVDBT_FALLBACK_MODE_MASK;
         bool trip = cpu->fallback_hard_tripped ||
-            env->cr[3] != cpu->fallback_entry_cr3 ||
-            (uint8_t)(flags & HF_CPL_MASK) != cpu->fallback_entry_cpl;
+            cur_cr3 != cpu->fallback_entry_cr3 ||
+            cur_cpl != cpu->fallback_entry_cpl ||
+            env->efer != cpu->fallback_entry_efer ||
+            cur_mode != cpu->fallback_entry_mode;
         if (!trip) {
             uint8_t peek[16];
             size_t got = hvdbt_read_guest_code(cs, pc, peek, sizeof(peek));
             if (got > 0 &&
                 engine_is_priv_boundary_insn(pc, peek, got,
-                                             (int)(flags & HF_CPL_MASK),
+                                             (int)cur_cpl,
                                              !(flags & HF_CS64_MASK))) {
                 trip = true;
             }
         }
         if (trip) {
+            if (!cpu->fallback_hard_tripped) {
+                cpu->stat_priv_circuit_breaks++;
+                cpu->stat_tcg_insns_saved_est += cpu->fallback_left;
+            }
             cpu->fallback_left = 0;
             cpu->fallback_step = 0;
             cpu->fallback_last_ext_ns = 0;
             cpu->fallback_hard_tripped = false;
+            tripped_now = true;
         }
     }
     if ((cpu->transition_guard || !cpu->fallback_left) && !exact) {
@@ -1669,21 +2549,29 @@ static uint32_t hvdbt_select_cflags(CPUState *cs, vaddr pc, uint32_t flags,
             return cflags;
         }
         if (!cpu->transition_guard) {
-            if (cpu->fallback_isolated) {
+            if (legacy) {
+                cpu->fallback_left = HVDBT_FALLBACK_LEGACY_QUOTA;
+            } else if (cpu->fallback_isolated) {
                 cpu->fallback_quantum = false;
                 cpu->fallback_isolated = false;
                 cpu->fallback_left = 0;
                 cpu->fallback_hard_tripped = false;
                 return cflags;
+            } else {
+                bool was_tripped = tripped_now || cpu->fallback_hard_tripped;
+                if (!was_tripped && cpu->fallback_step < 4) {
+                    cpu->fallback_step++;
+                } else if (was_tripped) {
+                    cpu->fallback_step = 1;
+                }
+                cpu->fallback_left = hvdbt_adaptive_quota(cpu->fallback_step);
+                CPUX86State *env = cpu_env(cs);
+                cpu->fallback_entry_cr3 = (flags & HF_LMA_MASK) ? env->cr[3] : (uint32_t)env->cr[3];
+                cpu->fallback_entry_cpl = (uint8_t)(flags & HF_CPL_MASK);
+                cpu->fallback_entry_efer = env->efer;
+                cpu->fallback_entry_mode = flags & HVDBT_FALLBACK_MODE_MASK;
+                cpu->fallback_hard_tripped = false;
             }
-            if (!cpu->fallback_hard_tripped && cpu->fallback_step < 2) {
-                cpu->fallback_step++;
-            }
-            cpu->fallback_left = hvdbt_adaptive_quota(cpu->fallback_step);
-            CPUX86State *env = cpu_env(cs);
-            cpu->fallback_entry_cr3 = env->cr[3];
-            cpu->fallback_entry_cpl = (uint8_t)(flags & HF_CPL_MASK);
-            cpu->fallback_hard_tripped = false;
         }
     }
     unsigned count = cflags & CF_COUNT_MASK;
@@ -1699,6 +2587,8 @@ static void hvdbt_completed_tb(CPUState *cs, unsigned instructions)
 {
     if (cs->cpu_index < HVDBT_MAX_CPUS) {
         HvCpu *cpu = HV(cs);
+        cpu->stat_tcg_tb_execs++;
+        cpu->stat_tcg_insns_exec += instructions;
         if (cpu->fallback_quantum) {
             cpu->fallback_left -= MIN(cpu->fallback_left, instructions);
         }
@@ -1707,18 +2597,23 @@ static void hvdbt_completed_tb(CPUState *cs, unsigned instructions)
 
 /* Run the unsupported instruction without an interrupt ahead of it.
  * Use CEngine's x86 decoder to look ahead up to 8 instructions (stopping at
- * branches/ret/syscall): isolated rare instructions (e.g. x87 fyl2x) get
- * fallback_left = 1 for immediate HVDBT re-entry, while confirmed consecutive
- * unimplemented sequences or rapid same-RIP repeats escalate 64 -> 512 -> 4096. */
+ * branches/ret/syscall/priv boundaries): isolated unsupported instructions
+ * (even inside large hot loops!) get fallback_left = 1 for immediate HVDBT
+ * re-entry, while confirmed dense unsupported clusters or tight loops
+ * (backedge within lookahead) escalate progressively 1 -> 32 -> 256 -> 2048
+ * (capped by LC_HVDBT_MAX_TCG_QUANTUM; legacy 65536 via LC_HVDBT_LEGACY_TCG_QUANTUM=1). */
 static void hvdbt_prepare_step(CPUState *cs)
 {
     CPUX86State *env = cpu_env(cs);
     HvCpu *cpu = HV(cs);
     unsigned instructions = 1;
+    bool lma = !!(env->hflags & HF_LMA_MASK);
     bool allow_extend = !(env->hflags & HF_INHIBIT_IRQ_MASK) &&
-        (env->hflags & HF_LMA_MASK) &&
+        (env->cr[0] & CR0_PG_MASK) &&
+        (lma || (env->cr[0] & CR0_PE_MASK)) &&
         ((env->hflags & HF_CS64_MASK) || (env->hflags & HF_CS32_MASK));
 
+    cpu->stat_fallbacks++;
     cpu->fallback_quantum = false;
     cpu->fallback_isolated = false;
     cpu->fallback_left = 0;
@@ -1726,85 +2621,115 @@ static void hvdbt_prepare_step(CPUState *cs)
 
     if (allow_extend) {
         uint8_t buf[144];
-        size_t got = hvdbt_read_guest_code(cs, env->eip, buf, sizeof(buf));
+        vaddr pc = lma ? env->eip : (uint32_t)env->eip;
+        size_t got = hvdbt_read_guest_code(cs, pc, buf, sizeof(buf));
         int cpl = (int)(env->hflags & HF_CPL_MASK);
         bool compat = !(env->hflags & HF_CS64_MASK);
         EngineFallbackProbe probe;
 
-        engine_probe_fallback_lookahead(env->eip, buf, got, cpl, compat,
+        engine_probe_fallback_lookahead(pc, buf, got, cpl, compat,
                                         HVDBT_FALLBACK_LOOKAHEAD_INSNS, &probe);
 
         if (probe.current_decoded && !probe.current_is_priv_or_io) {
-            int64_t now_ns = g_get_monotonic_time() * 1000LL;
-            uint64_t rip = env->eip;
-            uint64_t cr3 = env->cr[3];
-            bool same_rip_repeat = false;
-            uint8_t repeat_streak = 0;
-            int match = -1;
+            uint64_t rip = pc;
+            uint64_t cr3 = lma ? env->cr[3] : (uint32_t)env->cr[3];
 
-            for (int i = 0; i < HVDBT_FALLBACK_REPEAT_SLOTS; i++) {
-                if (cpu->fallback_hist[i].rip == rip &&
-                    cpu->fallback_hist[i].cr3 == cr3 &&
-                    cpu->fallback_hist[i].last_ns != 0) {
-                    match = i;
-                    break;
-                }
-            }
-            if (match >= 0) {
-                if (now_ns - cpu->fallback_hist[match].last_ns <=
-                    HVDBT_FALLBACK_REPEAT_WINDOW_NS) {
-                    same_rip_repeat = true;
-                    if (cpu->fallback_hist[match].streak < 3) {
-                        cpu->fallback_hist[match].streak++;
-                    }
-                    repeat_streak = cpu->fallback_hist[match].streak;
-                } else {
-                    cpu->fallback_hist[match].streak = 0;
-                }
-                cpu->fallback_hist[match].last_ns = now_ns;
-            } else {
-                int slot = cpu->fallback_hist_next++ & (HVDBT_FALLBACK_REPEAT_SLOTS - 1);
-                cpu->fallback_hist[slot].rip = rip;
-                cpu->fallback_hist[slot].cr3 = cr3;
-                cpu->fallback_hist[slot].last_ns = now_ns;
-                cpu->fallback_hist[slot].streak = 0;
-            }
-
-            bool consecutive_unimpl = probe.lookahead_unsupported > 0;
-            if (!consecutive_unimpl && !same_rip_repeat) {
-                cpu->fallback_quantum = true;
-                cpu->fallback_isolated = true;
-                cpu->fallback_left = 1;
-                cpu->fallback_step = 0;
-                cpu->fallback_last_ext_ns = 0;
-                instructions = 1;
-            } else {
-                uint8_t step = 0;
-                if (consecutive_unimpl) {
-                    if (cpu->fallback_last_ext_ns != 0 &&
-                        now_ns - cpu->fallback_last_ext_ns <=
-                            HVDBT_FALLBACK_REPEAT_WINDOW_NS) {
-                        step = cpu->fallback_step < 2 ? (uint8_t)(cpu->fallback_step + 1) : 2;
-                    } else {
-                        step = 0;
-                    }
-                }
-                if (same_rip_repeat && repeat_streak > 0) {
-                    uint8_t rep_step = (uint8_t)MIN(repeat_streak - 1, 2);
-                    if (!consecutive_unimpl || rep_step > step) {
-                        step = rep_step;
-                    }
-                }
-                unsigned quota = hvdbt_adaptive_quota(step);
+            if (hvdbt_legacy_tcg_quantum()) {
                 cpu->fallback_quantum = true;
                 cpu->fallback_isolated = false;
-                cpu->fallback_step = step;
-                cpu->fallback_left = quota;
-                cpu->fallback_last_ext_ns = now_ns;
-                instructions = MIN(quota, 256u);
+                cpu->fallback_left = HVDBT_FALLBACK_LEGACY_QUOTA;
+                instructions = 256u;
+            } else {
+                int64_t now_ns = g_get_monotonic_time() * 1000LL;
+                bool consecutive_unimpl = probe.lookahead_unsupported > 0;
+                bool tight_loop = probe.tight_loop_backedge;
+
+                if (consecutive_unimpl) {
+                    cpu->stat_lookahead_dense++;
+                }
+                if (tight_loop) {
+                    cpu->stat_lookahead_tight_loop++;
+                }
+
+                if (!consecutive_unimpl && !tight_loop) {
+                    /* Isolated unsupported op followed by natively supported HVDBT
+                     * instructions: run ONLY this 1 op in TCG and return immediately. */
+                    cpu->fallback_quantum = true;
+                    cpu->fallback_isolated = true;
+                    cpu->fallback_left = 1;
+                    cpu->fallback_step = 0;
+                    cpu->fallback_last_ext_ns = 0;
+                    instructions = 1;
+                    cpu->stat_lookahead_single++;
+                    cpu->stat_tcg_insns_saved_est += hvdbt_max_tcg_quantum() - 1;
+                } else {
+                    bool same_rip_repeat = false;
+                    uint8_t repeat_streak = 0;
+                    int match = -1;
+
+                    for (int i = 0; i < HVDBT_FALLBACK_REPEAT_SLOTS; i++) {
+                        if (cpu->fallback_hist[i].rip == rip &&
+                            cpu->fallback_hist[i].cr3 == cr3 &&
+                            cpu->fallback_hist[i].last_ns != 0) {
+                            match = i;
+                            break;
+                        }
+                    }
+                    if (match >= 0) {
+                        if (now_ns - cpu->fallback_hist[match].last_ns <=
+                            HVDBT_FALLBACK_REPEAT_WINDOW_NS) {
+                            same_rip_repeat = true;
+                            if (cpu->fallback_hist[match].streak < 4) {
+                                cpu->fallback_hist[match].streak++;
+                            }
+                            repeat_streak = cpu->fallback_hist[match].streak;
+                        } else {
+                            cpu->fallback_hist[match].streak = 0;
+                        }
+                        cpu->fallback_hist[match].last_ns = now_ns;
+                    } else {
+                        int slot = cpu->fallback_hist_next++ & (HVDBT_FALLBACK_REPEAT_SLOTS - 1);
+                        cpu->fallback_hist[slot].rip = rip;
+                        cpu->fallback_hist[slot].cr3 = cr3;
+                        cpu->fallback_hist[slot].last_ns = now_ns;
+                        cpu->fallback_hist[slot].streak = 0;
+                    }
+
+                    uint8_t step = 0;
+                    if (consecutive_unimpl) {
+                        if (cpu->fallback_last_ext_ns != 0 &&
+                            now_ns - cpu->fallback_last_ext_ns <=
+                                HVDBT_FALLBACK_REPEAT_WINDOW_NS) {
+                            step = cpu->fallback_step < 4 ? (uint8_t)(cpu->fallback_step + 1) : 4;
+                        } else {
+                            step = 1;
+                        }
+                    }
+                    if (same_rip_repeat && repeat_streak > 0) {
+                        uint8_t rep_step = (uint8_t)MIN(repeat_streak, 4);
+                        if (!consecutive_unimpl || rep_step > step) {
+                            step = rep_step;
+                        }
+                    }
+
+                    unsigned quota = hvdbt_adaptive_quota(step);
+                    cpu->fallback_quantum = true;
+                    cpu->fallback_isolated = (quota <= 1);
+                    cpu->fallback_step = step;
+                    cpu->fallback_left = quota;
+                    cpu->fallback_last_ext_ns = quota > 1 ? now_ns : 0;
+                    instructions = MIN(quota, 256u);
+                    if (quota <= 1) {
+                        cpu->stat_lookahead_single++;
+                    } else {
+                        cpu->stat_adaptive_stepups++;
+                    }
+                }
             }
             cpu->fallback_entry_cr3 = cr3;
             cpu->fallback_entry_cpl = (uint8_t)cpl;
+            cpu->fallback_entry_efer = env->efer;
+            cpu->fallback_entry_mode = env->hflags & HVDBT_FALLBACK_MODE_MASK;
         }
     }
     /* A cached fallback is checked against the bytes actually decoded for
@@ -1812,6 +2737,64 @@ static void hvdbt_prepare_step(CPUState *cs)
      * normal TCG block, even if another CPU compiles the same address. */
     cs->cflags_next_tb = (cs->tcg_cflags & ~CF_COUNT_MASK) | CF_NOIRQ |
         CF_NO_GOTO_TB | CF_NO_GOTO_PTR | CF_HANDOFF_GUARD | instructions;
+}
+
+static void hvdbt_vmport_hb_note_gpa(void *opaque, hwaddr gpa, uint64_t len)
+{
+    (void)opaque;
+    EngineHandle *engine = __atomic_load_n(&hv.engine, __ATOMIC_ACQUIRE);
+    if (engine && len > 0) {
+        engine_note_write(engine, gpa, len);
+    }
+}
+
+/* Accelerate VMware GuestRPC high-bandwidth backdoor REP INSB (F3 6C) / REP OUTSB (F3 6E) on port 0x5659
+ * with page-granularity direct host-RAM memcpy instead of falling back to TCG 1-byte-per-BQL-lock loops. */
+static bool hvdbt_try_vmport_hb_bulk(CPUState *cs)
+{
+    if (!hv.vmport_present) {
+        return false;
+    }
+    CPUX86State *env = cpu_env(cs);
+    if ((env->regs[R_EDX] & 0xffffu) != 0x5659u ||
+        (uint32_t)env->regs[R_EAX] != 0x564D5868u ||
+        (env->regs[R_EBX] & 0xffffu) != 0u ||
+        (env->eflags & DF_MASK) != 0u) {
+        return false;
+    }
+    uint8_t code[2] = { 0, 0 };
+    if (cpu_memory_rw_debug(cs, env->eip, code, 2, false) != 0 ||
+        code[0] != 0xf3u || (code[1] != 0x6cu && code[1] != 0x6eu)) {
+        return false;
+    }
+    bool is_write = (code[1] == 0x6eu);
+    if (env->segs[is_write ? R_DS : R_ES].base != 0) {
+        return false;
+    }
+    bool is_64 = (env->hflags & HF_CS64_MASK) != 0;
+    uint64_t cnt = is_64 ? env->regs[R_ECX] : (uint32_t)env->regs[R_ECX];
+    if (cnt == 0) {
+        env->eip += 2;
+        return true;
+    }
+    int ptr_reg = is_write ? R_ESI : R_EDI;
+    uint64_t addr = is_64 ? env->regs[ptr_reg] : (uint32_t)env->regs[ptr_reg];
+    uint64_t copied = 0;
+    if (!vmport_hb_bulk_transfer(cs, is_write, addr, cnt, &copied,
+                                 hvdbt_vmport_hb_note_gpa, NULL)) {
+        return false;
+    }
+    uint64_t new_ptr = addr + copied;
+    uint64_t new_cnt = cnt - copied;
+    env->regs[ptr_reg] = is_64 ? new_ptr : (uint32_t)new_ptr;
+    env->regs[R_ECX] = is_64 ? new_cnt : (uint32_t)new_cnt;
+    if (new_cnt == 0) {
+        env->eip += 2;
+        return true;
+    }
+    /* Partial transfer stopped at an unmapped/RO page boundary: leave EIP on F3 6C/6E
+     * so TCG executes the faulting byte and delivers the architectural #PF. */
+    return false;
 }
 
 static void hvdbt_run(CPUState *cs)
@@ -1828,7 +2811,7 @@ static void hvdbt_run(CPUState *cs)
         engine_apic_shared_ptrs(cpu->engine, &apic->hvdbt_tpr, &apic->hvdbt_irr_prio);
         int irrv = apic_get_highest_priority_irr(apic);
         qatomic_set(apic->hvdbt_irr_prio, irrv >= 0 ? (uint32_t)(irrv & 0xf0) : 0);
-        qatomic_set(apic->hvdbt_tpr, apic->tpr & 0xf0);
+        qatomic_set(apic->hvdbt_tpr, apic->tpr & 0xff);
     }
     cpu->cs = cs;
     if (!cpu->eoi_isr) {
@@ -1868,10 +2851,9 @@ static void hvdbt_run(CPUState *cs)
      */
     bql_unlock();
     cpu_exec_start(cs);
-    int64_t run_enter_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    hvdbt_qos_sample(cpu, false, false);
     result = engine_run(cpu->engine);
-    int64_t run_leave_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    hvdbt_update_qos_after_run(cpu, run_enter_ns, run_leave_ns);
+    hvdbt_qos_sample(cpu, false, false);
     cpu_exec_end(cs);
     bql_lock();
     __atomic_store_n(cpu->fast_in_engine, 0u, __ATOMIC_SEQ_CST);
@@ -1880,7 +2862,9 @@ static void hvdbt_run(CPUState *cs)
 
     switch (result) {
     case ENGINE_RUN_FALLBACK:
-        hvdbt_prepare_step(cs);
+        if (!hvdbt_try_vmport_hb_bulk(cs)) {
+            hvdbt_prepare_step(cs);
+        }
         break;
     case ENGINE_RUN_BOUNDARY: /* whatever asked for the stop is in TCG's loop now */
         break;
@@ -1908,12 +2892,22 @@ static void hvdbt_kick(CPUState *cs)
     }
     if (cpu_exclusive_pending()) {
         engine_count_exclusive_stop(cpu->engine);
-        engine_request_boundary(cpu->engine);
-    } else if (qatomic_read(&cs->stop) || !cpu_work_list_empty(cs)) {
-        engine_request_boundary(cpu->engine);
+        engine_request_boundary_local(cpu->engine);
+        if (!hvdbt_try_wake_hlt(cpu)) {
+            engine_kick(cpu->engine);
+        }
+    } else if (qatomic_read(&cs->stop) || qatomic_read(&cs->unplug) ||
+               !cpu_work_list_empty(cs) ||
+               cpu_test_interrupt(cs, OTHER_INTERRUPTS | CPU_INTERRUPT_HALT | CPU_INTERRUPT_DEBUG)) {
+        engine_request_boundary_local(cpu->engine);
+        if (!hvdbt_try_wake_hlt(cpu)) {
+            engine_kick(cpu->engine);
+        }
     } else {
         engine_set_irq_line(cpu->engine, true);
-        engine_kick(cpu->engine);
+        if (!hvdbt_try_wake_hlt(cpu)) {
+            engine_kick(cpu->engine);
+        }
     }
 }
 
@@ -2009,7 +3003,12 @@ static void hvdbt_find_kernel(CPUState *cs)
     CPUX86State *env = cpu_env(cs);
     uint32_t head[8];
 
-    for (uint64_t at = env->eip & ~0xfffULL; at > env->eip - (64ULL << 20); at -= 4096) {
+    if (!(env->hflags & HF_LMA_MASK)) {
+        return;
+    }
+    uint64_t start = env->eip & ~0xfffULL;
+    uint64_t limit = start > (64ULL << 20) ? start - (64ULL << 20) : 0;
+    for (uint64_t at = start; at > limit; at -= 4096) {
         if (!cpu_memory_rw_debug(cs, at, head, sizeof head, false) && head[0] == 0xfeedfacf && head[3] == 2 /* MH_EXECUTE */) {
             g_autofree char *line = g_strdup_printf("kernel header at 0x%" PRIx64 ", slide 0x%" PRIx64, at, at - unslid_base);
             hv.kernel_base = at;

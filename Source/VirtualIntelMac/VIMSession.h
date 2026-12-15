@@ -1,12 +1,26 @@
 #import <Cocoa/Cocoa.h>
 @class VIMMachine;
+@class VIMVMwareToolsController;
 NS_ASSUME_NONNULL_BEGIN
 @interface VIMSession : NSWindowController <NSMenuItemValidation>
 @property(nonatomic, readonly) BOOL retinaEnabled;
 @property(nonatomic, readonly) NSString *displayMode;
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
+@property(nonatomic, readonly) BOOL isWindowsGuest;
+@property(nonatomic, readonly) BOOL windowsRetinaEnabled;
+@property(nonatomic, readonly) BOOL windowsAutoDisplayScalingEnabled;
+@property(nonatomic, readonly) BOOL windowsSupportsDisplayScaling;
+@property(nonatomic, readonly) BOOL dynamicResolutionEnabled;
+@property(nonatomic, readonly) BOOL supportsUEFIFirmwareBoot;
+@property(nonatomic, readonly) BOOL supportsSeaBIOSBootMenu;
+@property(nonatomic, readonly) BOOL supportsFirmwareBootMenu;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine;
++ (void)vmwareToolsPreferencesChangedForMachine:(VIMMachine *)machine;
++ (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
 + (void)showMachineWindow:(VIMMachine *)machine;
@@ -15,6 +29,27 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES accepts the request; Apple silicon first verifies Rosetta asynchronously.
 /// Missing Rosetta cancels that start and presents Apple's installation option.
 + (BOOL)openMachine:(VIMMachine *)machine error:(NSError **)error;
++ (BOOL)openMachine:(VIMMachine *)machine bootToFirmware:(BOOL)bootToFirmware error:(NSError **)error;
++ (BOOL)openMachine:(VIMMachine *)machine
+     bootToFirmware:(BOOL)bootToFirmware
+   extraEnvironment:(nullable NSDictionary<NSString *, NSString *> *)extraEnvironment
+              error:(NSError **)error;
++ (NSArray<NSDictionary *> *)debugSessionSnapshots;
++ (void)debugCaptureScreenshotForMachineQuery:(NSString *)query
+                                       toPath:(nullable NSString *)outPath
+                                   completion:(void (^)(NSDictionary *result))completion;
++ (void)debugShowPerformanceMonitorForMachineQuery:(NSString *)query
+                                               tab:(nullable NSString *)tabName
+                                            toPath:(nullable NSString *)outPath
+                                        completion:(void (^)(NSDictionary *result))completion;
++ (void)debugSendTCLOForMachineQuery:(NSString *)query
+                                 app:(NSString *)app
+                             payload:(NSData *)payload
+                             timeout:(NSTimeInterval)timeout
+                          completion:(void (^)(NSDictionary *result))completion;
++ (BOOL)machineSupportsUEFIFirmwareBoot:(VIMMachine *)machine;
++ (BOOL)machineSupportsSeaBIOSBootMenu:(VIMMachine *)machine;
++ (BOOL)machineSupportsFirmwareBootMenu:(VIMMachine *)machine;
 /// Development/production-path preparation entry point; does not install yet.
 + (BOOL)prepareMachine:(VIMMachine *)machine error:(NSError **)error;
 /// Prepare and install using the native transaction; leaves reboot explicit.
@@ -39,6 +74,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)forceStop:(id)sender;
 - (IBAction)showInstallationGuide:(id)sender;
 - (IBAction)showSessionDetails:(id)sender;
+- (IBAction)showPerformanceMonitor:(id)sender;
 - (IBAction)finishGraphicsSetup:(id)sender;
 - (IBAction)checkGraphicsSetup:(id)sender;
 - (IBAction)showGuestDiagnostics:(id)sender;
@@ -46,6 +82,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSMenu *)deviceMenuForKind:(NSString *)kind;
 - (IBAction)sendMenuShortcut:(NSMenuItem *)sender;
 - (IBAction)resetMachine:(id)sender;
+- (IBAction)bootToUEFIFirmware:(id)sender;
 - (IBAction)changeRetinaMode:(NSMenuItem *)sender;
 - (IBAction)changeDisplayScalingFilter:(NSMenuItem *)sender;
 - (IBAction)takeScreenshot:(id)sender;
@@ -60,8 +97,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (IBAction)downloadApps:(id)sender;
 - (IBAction)chooseOpticalMedia:(id)sender;
 - (IBAction)ejectOpticalMedia:(id)sender;
+- (IBAction)installWindowsVMwareTools:(id)sender;
+- (IBAction)insertXPWindowsVMwareToolsISO:(id)sender;
 + (void)chooseOpticalMediaForMachine:(VIMMachine *)machine window:(NSWindow *)window;
 + (void)ejectOpticalMediaForMachine:(VIMMachine *)machine window:(NSWindow *)window;
++ (void)installVMwareToolsForMachine:(VIMMachine *)machine window:(nullable NSWindow *)window;
 + (NSString *)connectedOpticalMediaForMachine:(VIMMachine *)machine;
 + (NSArray<NSDictionary *> *)connectedImagesForMachine:(VIMMachine *)machine;
 + (void)chooseImageForMachine:(VIMMachine *)machine slot:(NSUInteger)slot window:(NSWindow *)window;

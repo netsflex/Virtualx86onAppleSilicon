@@ -1,0 +1,212 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="810" viewBox="0 0 960 810" role="img" aria-label="Virtual Intel Mac Windows Edition Benchmarks on Apple M5 Pro vs Intel Core i9-12900K">
+  <defs>
+    <linearGradient id="gBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0969da"/>
+      <stop offset="100%" stop-color="#218bff"/>
+    </linearGradient>
+    <linearGradient id="gGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1a7f37"/>
+      <stop offset="100%" stop-color="#2da44e"/>
+    </linearGradient>
+    <linearGradient id="gPurple" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8250df"/>
+      <stop offset="100%" stop-color="#a475f9"/>
+    </linearGradient>
+    <linearGradient id="gOrange" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d45500"/>
+      <stop offset="100%" stop-color="#fb8f44"/>
+    </linearGradient>
+    <linearGradient id="gAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#bf8700"/>
+      <stop offset="100%" stop-color="#d4a72c"/>
+    </linearGradient>
+    <linearGradient id="gGray" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8c959f"/>
+      <stop offset="100%" stop-color="#afb8c1"/>
+    </linearGradient>
+    <linearGradient id="gSlate" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#57606a"/>
+      <stop offset="100%" stop-color="#6e7781"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Helvetica, Arial, sans-serif; }
+  </style>
+
+  <!-- Outer White Card -->
+  <rect x="0.5" y="0.5" width="959" height="809" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="32" y="40" fill="#1f2328" font-size="21" font-weight="700">Measured Performance on Apple M5 Pro vs. Core i9-12900K</text>
+  <text x="32" y="61" fill="#59636e" font-size="13">Real Windows guests via full-system x86/x64 translation — outperforming Rosetta 2 and matching desktop x86</text>
+
+  <!-- Legend Row -->
+  <g transform="translate(32, 74)">
+    <rect x="0" y="0" width="12" height="12" rx="3" fill="url(#gBlue)"/>
+    <text x="17" y="10" fill="#1f2328" font-size="12" font-weight="600">This App (Apple M5 Pro)</text>
+
+    <rect x="180" y="0" width="12" height="12" rx="3" fill="url(#gOrange)"/>
+    <text x="197" y="10" fill="#1f2328" font-size="12" font-weight="600">Bare-Metal i9-12900K (ref.)</text>
+
+    <rect x="380" y="0" width="12" height="12" rx="3" fill="url(#gGray)"/>
+    <text x="397" y="10" fill="#59636e" font-size="12">macOS Rosetta 2</text>
+
+    <rect x="520" y="0" width="12" height="12" rx="3" fill="url(#gSlate)"/>
+    <text x="537" y="10" fill="#59636e" font-size="12">Native ARM64 (M5 Pro)</text>
+  </g>
+
+  <!-- KPI Hero Strip (4 cards across x=32..928) -->
+  <g transform="translate(32, 102)">
+    <rect x="0" y="0" width="212" height="66" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="16" y="24" fill="#59636e" font-size="11" font-weight="600">7-ZIP 16T vs i9-12900K</text>
+    <text x="16" y="52" fill="#0969da" font-size="24" font-weight="800">~102%</text>
+    <text x="108" y="51" fill="#59636e" font-size="11.5">132.4k vs ~130k</text>
+
+    <rect x="228" y="0" width="212" height="66" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="244" y="24" fill="#59636e" font-size="11" font-weight="600">GEEKBENCH 7 MC vs 12900K</text>
+    <text x="244" y="52" fill="#8250df" font-size="24" font-weight="800">~87%</text>
+    <text x="322" y="51" fill="#59636e" font-size="11.5">14,411+ vs ~16.5k</text>
+
+    <rect x="456" y="0" width="212" height="66" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="472" y="24" fill="#59636e" font-size="11" font-weight="600">7-ZIP 1T vs ROSETTA 2</text>
+    <text x="472" y="52" fill="#1a7f37" font-size="24" font-weight="800">+35.5%</text>
+    <text x="572" y="51" fill="#59636e" font-size="11.5">8,599 MIPS</text>
+
+    <rect x="684" y="0" width="212" height="66" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="700" y="24" fill="#59636e" font-size="11" font-weight="600">XP SUPERPI 1M vs 12900K</text>
+    <text x="700" y="52" fill="#d45500" font-size="24" font-weight="800">~82%</text>
+    <text x="778" y="51" fill="#59636e" font-size="11.5">8.16s vs ~6.69s</text>
+  </g>
+
+  <!-- Section 1: 64-bit Windows -->
+  <rect x="32" y="184" width="896" height="328" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="50" y="210" fill="#1f2328" font-size="15" font-weight="700">64-bit Windows (Win7 / Win10 / Win2022) — Higher is Better</text>
+
+  <!-- 7-Zip 16-Thread (4 bars including i9-12900K) -->
+  <text x="50" y="234" fill="#59636e" font-size="11.5" font-weight="600">7-ZIP 26.06 MULTI-THREAD (MIPS)</text>
+  <text x="50" y="257" fill="#59636e" font-size="12.5" font-weight="500">Native ARM64 (M5 Pro)</text>
+  <rect x="230" y="243" width="360" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="230" y="243" width="360" height="20" rx="5" fill="url(#gSlate)"/>
+  <text x="599" y="257" fill="#59636e" font-size="12.5" font-weight="500">158,765</text>
+  <text x="50" y="283" fill="#1f2328" font-size="12.5" font-weight="700">Virtual Intel Mac (16T)</text>
+  <rect x="230" y="269" width="360" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="230" y="269" width="300" height="20" rx="5" fill="url(#gBlue)"/>
+  <text x="539" y="283" fill="#1f2328" font-size="12.5" font-weight="700">132,350</text>
+  <rect x="654.9" y="269" width="255.1" height="20" rx="10" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+  <text x="782.4" y="283" text-anchor="middle" fill="#116329" font-size="11" font-weight="700">≈ Bare-Metal i9-12900K · 83.4% Native</text>
+  <text x="50" y="309" fill="#59636e" font-size="12.5" font-weight="500">Core i9-12900K (ref.)</text>
+  <rect x="230" y="295" width="360" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="230" y="295" width="295" height="20" rx="5" fill="url(#gOrange)"/>
+  <text x="534" y="309" fill="#59636e" font-size="12.5" font-weight="500">~130,000</text>
+  <text x="50" y="335" fill="#59636e" font-size="12.5" font-weight="500">macOS Rosetta 2 (AVX)</text>
+  <rect x="230" y="321" width="360" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="230" y="321" width="233" height="20" rx="5" fill="url(#gGray)"/>
+  <text x="472" y="335" fill="#59636e" font-size="12.5" font-weight="500">102,547</text>
+
+  <!-- Divider -->
+  <line x1="50" y1="354" x2="910" y2="354" stroke="#d8dee4" stroke-width="1"/>
+
+  <!-- Bottom of Section 1: Geekbench 7 SC & MC side-by-side (each with i9-12900K!) -->
+  <text x="50" y="376" fill="#59636e" font-size="11.5" font-weight="600">GEEKBENCH 7 PRO SINGLE-CORE (AVX2)</text>
+  <text x="50" y="400" fill="#59636e" font-size="12.5" font-weight="500">Core i9-12900K (ref.)</text>
+  <rect x="196" y="386" width="195" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="196" y="386" width="195" height="20" rx="5" fill="url(#gOrange)"/>
+  <text x="400" y="400" fill="#59636e" font-size="12.5" font-weight="500">~2,275</text>
+  <text x="50" y="426" fill="#1f2328" font-size="12.5" font-weight="700">Virtual Intel Mac</text>
+  <rect x="196" y="412" width="195" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="196" y="412" width="148" height="20" rx="5" fill="url(#gPurple)"/>
+  <text x="353" y="426" fill="#1f2328" font-size="12.5" font-weight="700">1,723</text>
+  <text x="50" y="452" fill="#59636e" font-size="12.5" font-weight="500">macOS Rosetta 2</text>
+  <rect x="196" y="438" width="195" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="196" y="438" width="124" height="20" rx="5" fill="url(#gGray)"/>
+  <text x="329" y="452" fill="#59636e" font-size="12.5" font-weight="500">~1,441</text>
+  <rect x="310" y="362" width="150" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b"/>
+  <text x="385" y="375" text-anchor="middle" fill="#116329" font-size="10.8" font-weight="700">76% 12900K · +19.6% R2</text>
+
+  <line x1="480" y1="364" x2="480" y2="496" stroke="#d8dee4" stroke-width="1"/>
+
+  <text x="500" y="376" fill="#59636e" font-size="11.5" font-weight="600">GEEKBENCH 7 PRO MULTI-CORE (AVX2)</text>
+  <text x="500" y="400" fill="#59636e" font-size="12.5" font-weight="500">Core i9-12900K (ref.)</text>
+  <rect x="646" y="386" width="195" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="646" y="386" width="195" height="20" rx="5" fill="url(#gOrange)"/>
+  <text x="850" y="400" fill="#59636e" font-size="12.5" font-weight="500">~16,540</text>
+  <text x="500" y="426" fill="#1f2328" font-size="12.5" font-weight="700">Virtual Intel Mac</text>
+  <rect x="646" y="412" width="195" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="646" y="412" width="170" height="20" rx="5" fill="url(#gBlue)"/>
+  <text x="825" y="426" fill="#1f2328" font-size="12.5" font-weight="700">14,411+</text>
+  <text x="500" y="452" fill="#59636e" font-size="12.5" font-weight="500">macOS Rosetta 2</text>
+  <rect x="646" y="438" width="195" height="20" rx="5" fill="#eaeef2"/>
+  <rect x="646" y="438" width="152" height="20" rx="5" fill="url(#gGray)"/>
+  <text x="807" y="452" fill="#59636e" font-size="12.5" font-weight="500">~12,867</text>
+  <rect x="762" y="362" width="148" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b"/>
+  <text x="836" y="375" text-anchor="middle" fill="#116329" font-size="10.8" font-weight="700">87% 12900K · +12.0% R2</text>
+
+  <!-- Compact footer strip inside Section 1 -->
+  <text x="50" y="492" fill="#59636e" font-size="12">7-Zip Single-Thread: <tspan fill="#0969da" font-weight="700">8,599 MIPS</tspan> vs Rosetta 2 <tspan font-weight="600">6,346</tspan> (<tspan fill="#1a7f37" font-weight="700">+35.5%</tspan>)</text>
+  <text x="500" y="492" fill="#59636e" font-size="12">Speedometer 3.0: <tspan fill="#9a6700" font-weight="700">13.4</tspan>  ·  Win7 WinSAT: <tspan fill="#1f2328" font-weight="700">7.9 / 7.9</tspan>  ·  Win2022 CPU: <tspan fill="#1f2328" font-weight="700">9.2</tspan></text>
+
+  <!-- Section 2: 32-bit Windows XP -->
+  <rect x="32" y="528" width="896" height="244" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="50" y="554" fill="#1f2328" font-size="15" font-weight="700">32-bit Windows XP SP3 (up to 16 vCPUs) — Multi-Core Scaling &amp; x87 Speed</text>
+
+  <!-- Left half: 7-Zip x86 1T -> 16T vertical bar chart -->
+  <text x="50" y="578" fill="#59636e" font-size="11.5" font-weight="600">7-ZIP x86 SCALING (1T → 16T, MIPS)</text>
+  <rect x="50" y="588" width="405" height="164" rx="8" fill="#ffffff" stroke="#d8dee4"/>
+
+  <rect x="78" y="712" width="44" height="12" rx="5" fill="#54aeff"/>
+  <text x="100" y="706" text-anchor="middle" fill="#1f2328" font-size="11" font-weight="700">6,282</text>
+  <text x="100" y="740" text-anchor="middle" fill="#59636e" font-size="11.5" font-weight="600">1T</text>
+  <rect x="150" y="696" width="44" height="28" rx="5" fill="#218bff"/>
+  <text x="172" y="690" text-anchor="middle" fill="#1f2328" font-size="11" font-weight="700">15,053</text>
+  <text x="172" y="740" text-anchor="middle" fill="#59636e" font-size="11.5" font-weight="600">2T</text>
+  <rect x="222" y="658" width="44" height="66" rx="5" fill="#0969da"/>
+  <text x="244" y="652" text-anchor="middle" fill="#1f2328" font-size="11" font-weight="700">35,381</text>
+  <text x="244" y="740" text-anchor="middle" fill="#59636e" font-size="11.5" font-weight="600">6T</text>
+  <rect x="294" y="638" width="44" height="86" rx="5" fill="#2da44e"/>
+  <text x="316" y="632" text-anchor="middle" fill="#1f2328" font-size="11" font-weight="700">46,267</text>
+  <text x="316" y="740" text-anchor="middle" fill="#59636e" font-size="11.5" font-weight="600">12T</text>
+  <rect x="366" y="627" width="44" height="97" rx="5" fill="#1a7f37"/>
+  <text x="388" y="621" text-anchor="middle" fill="#1f2328" font-size="11" font-weight="700">52,217</text>
+  <text x="388" y="740" text-anchor="middle" fill="#59636e" font-size="11.5" font-weight="600">16T</text>
+
+  <!-- Right half: SuperPI 1M (lower is better, with bare-metal i9-12900K!) -->
+  <text x="480" y="578" fill="#59636e" font-size="11.5" font-weight="600">SUPERPI 1M (SECONDS — LOWER IS BETTER)</text>
+  <rect x="480" y="588" width="430" height="114" rx="8" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="494" y="612" fill="#59636e" font-size="12.5" font-weight="500">Early Baseline</text>
+  <rect x="618" y="598" width="205" height="17" rx="5" fill="#eaeef2"/>
+  <rect x="618" y="598" width="205" height="17" rx="5" fill="url(#gGray)"/>
+  <text x="832" y="612" fill="#59636e" font-size="12.5" font-weight="500">31.47 s</text>
+  <text x="494" y="636" fill="#59636e" font-size="12.5" font-weight="500">Mid Optimization</text>
+  <rect x="618" y="622" width="205" height="17" rx="5" fill="#eaeef2"/>
+  <rect x="618" y="622" width="110" height="17" rx="5" fill="url(#gAmber)"/>
+  <text x="737" y="636" fill="#59636e" font-size="12.5" font-weight="500">16.89 s</text>
+  <text x="494" y="660" fill="#1f2328" font-size="12.5" font-weight="700">Current Build</text>
+  <rect x="618" y="646" width="205" height="17" rx="5" fill="#eaeef2"/>
+  <rect x="618" y="646" width="53" height="17" rx="5" fill="url(#gGreen)"/>
+  <text x="680" y="660" fill="#1f2328" font-size="12.5" font-weight="700">8.16 s</text>
+  <text x="494" y="684" fill="#59636e" font-size="12.5" font-weight="500">i9-12900K (ref.)</text>
+  <rect x="618" y="670" width="205" height="17" rx="5" fill="#eaeef2"/>
+  <rect x="618" y="670" width="44" height="17" rx="5" fill="url(#gOrange)"/>
+  <text x="671" y="684" fill="#59636e" font-size="12.5" font-weight="500">~6.69 s</text>
+  <rect x="768" y="646" width="130" height="18" rx="9" fill="#dafbe1" stroke="#4ac26b"/>
+  <text x="833" y="659" text-anchor="middle" fill="#116329" font-size="10.5" font-weight="700">3.86× · ~82% 12900K</text>
+
+  <!-- Bottom right pills: CPU-Z, WinRAR, Fritz -->
+  <g transform="translate(480, 710)">
+    <rect x="0" y="0" width="138" height="42" rx="8" fill="#ffffff" stroke="#d8dee4"/>
+    <text x="12" y="17" fill="#59636e" font-size="10.5" font-weight="600">CPU-Z 16T</text>
+    <text x="12" y="34" fill="#0969da" font-size="14" font-weight="800">950.0 <tspan fill="#1a7f37" font-size="11">(13.4×)</tspan></text>
+
+    <rect x="146" y="0" width="138" height="42" rx="8" fill="#ffffff" stroke="#d8dee4"/>
+    <text x="158" y="17" fill="#59636e" font-size="10.5" font-weight="600">WINRAR 16T</text>
+    <text x="158" y="34" fill="#8250df" font-size="14" font-weight="800">19.3 MB/s</text>
+
+    <rect x="292" y="0" width="138" height="42" rx="8" fill="#ffffff" stroke="#d8dee4"/>
+    <text x="304" y="17" fill="#59636e" font-size="10.5" font-weight="600">FRITZ CHESS 2T</text>
+    <text x="304" y="34" fill="#9a6700" font-size="14" font-weight="800">4,721 kn/s</text>
+  </g>
+
+  <!-- Footer footnote -->
+  <text x="32" y="794" fill="#6e7781" font-size="11">All guest results measured on Apple M5 Pro. Bare-metal Intel Core i9-12900K (16C/24T, stock) figures are public desktop reference averages.</text>
+</svg>

@@ -77,8 +77,8 @@
     [self buildGuestMenus:session];
     [self.fileMenu removeAllItems];
     if(!guest) {
-        [self add:VIMLocalized(@"menu.new-virtual-intel-mac", @"New Virtual Intel Mac…") action:@selector(newMac:) key:@"n" to:self.fileMenu target:NSApp.delegate];
-        [self add:VIMLocalized(@"menu.open-virtual-intel-mac", @"Open Virtual Intel Mac…") action:@selector(openExistingMac:) key:@"o" to:self.fileMenu target:self.library];
+        [self add:VIMLocalized(@"menu.new-virtual-intel-mac", @"New ChimeraVM…") action:@selector(newMac:) key:@"n" to:self.fileMenu target:NSApp.delegate];
+        [self add:VIMLocalized(@"menu.open-virtual-intel-mac", @"Open ChimeraVM…") action:@selector(openExistingMac:) key:@"o" to:self.fileMenu target:self.library];
         VIMMachine *selected=self.library.selectedMachine;
         if(selected&&self.activeWindow==self.library.view.window) {
             [self.fileMenu addItem:NSMenuItem.separatorItem];
@@ -91,17 +91,33 @@
     if(guest) {
         NSMenuItem *full=[self add:(self.activeWindow.styleMask&NSWindowStyleMaskFullScreen)?VIMLocalized(@"menu.exit-full-screen", @"Exit Full Screen"):VIMLocalized(@"menu.enter-full-screen", @"Enter Full Screen") action:@selector(toggleFullScreen:) key:@"f" to:self.viewMenu target:self.activeWindow];full.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;
         [self.viewMenu addItem:NSMenuItem.separatorItem];
-        NSMenuItem *retina=[self.viewMenu addItemWithTitle:session.supportsRetinaDisplay?VIMLocalized(@"ui.retina-resolution", @"Retina Resolution"):VIMLocalized(@"ui.resolution", @"Resolution") action:nil keyEquivalent:@""];retina.identifier=@"vim.resolution";retina.submenu=[NSMenu new];
-        for(NSUInteger i=0;i<3;i++) {
-            if(i==1&&!session.supportsRetinaDisplay)continue;
-            NSMenuItem *item=[self add:@[VIMLocalized(@"settings.more-space", @"More Space"),VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display"),VIMLocalized(@"ui.scaled", @"Scaled")][i] action:@selector(changeRetinaMode:) key:@"" to:retina.submenu target:session];item.tag=i;item.state=[session.displayMode isEqual:@[@"space",@"retina",@"scaled"][i]]?NSControlStateValueOn:NSControlStateValueOff;
+        if(session.isWindowsGuest) {
+            NSMenuItem *res=[self.viewMenu addItemWithTitle:VIMLocalized(@"ui.resolution", @"Resolution") action:nil keyEquivalent:@""];res.identifier=@"vim.resolution";res.submenu=[NSMenu new];
+            NSMenuItem *autofit=[self add:VIMLocalized(@"menu.auto-fit-window", @"Auto-Fit Window Resolution") action:@selector(toggleWindowsAutoFit:) key:@"" to:res.submenu target:session];
+            autofit.state=session.dynamicResolutionEnabled?NSControlStateValueOn:NSControlStateValueOff;
+            NSMenuItem *retinaItem=[self add:VIMLocalized(@"settings.use-full-resolution-for-retina", @"Use Full Resolution for Retina Display") action:@selector(toggleWindowsRetinaMode:) key:@"" to:res.submenu target:session];
+            retinaItem.state=session.windowsRetinaEnabled?NSControlStateValueOn:NSControlStateValueOff;
+            if(session.windowsSupportsDisplayScaling) {
+                NSMenuItem *dpiItem=[self add:VIMLocalized(@"settings.auto-adjust-windows-ui-size", @"Automatically Adjust Windows UI Size") action:@selector(toggleWindowsAutoDisplayScaling:) key:@"" to:res.submenu target:session];
+                dpiItem.state=session.windowsAutoDisplayScalingEnabled?NSControlStateValueOn:NSControlStateValueOff;
+                dpiItem.enabled=session.windowsRetinaEnabled;
+            }
+        } else {
+            NSMenuItem *retina=[self.viewMenu addItemWithTitle:session.supportsRetinaDisplay?VIMLocalized(@"ui.retina-resolution", @"Retina Resolution"):VIMLocalized(@"ui.resolution", @"Resolution") action:nil keyEquivalent:@""];retina.identifier=@"vim.resolution";retina.submenu=[NSMenu new];
+            for(NSUInteger i=0;i<3;i++) {
+                if(i==1&&!session.supportsRetinaDisplay)continue;
+                NSMenuItem *item=[self add:@[VIMLocalized(@"settings.more-space", @"More Space"),VIMLocalized(@"settings.best-for-retina-display", @"Best for Retina display"),VIMLocalized(@"ui.scaled", @"Scaled")][i] action:@selector(changeRetinaMode:) key:@"" to:retina.submenu target:session];item.tag=i;item.state=[session.displayMode isEqual:@[@"space",@"retina",@"scaled"][i]]?NSControlStateValueOn:NSControlStateValueOff;
+            }
         }
         NSMenuItem *filter=[self.viewMenu addItemWithTitle:VIMLocalized(@"menu.scaling-filter", @"Scaling Filter") action:nil keyEquivalent:@""];filter.submenu=[NSMenu new];
         for(NSString *value in @[@"nearest",@"linear"]) {
             NSMenuItem *item=[self add:[value isEqual:@"nearest"]?VIMLocalized(@"settings.nearest-neighbor", @"Nearest Neighbor"):VIMLocalized(@"ui.linear", @"Linear") action:@selector(changeDisplayScalingFilter:) key:@"" to:filter.submenu target:session];
             item.representedObject=value;item.state=[session.displayScalingFilter isEqual:value]?NSControlStateValueOn:NSControlStateValueOff;
         }
-        [self.viewMenu addItem:NSMenuItem.separatorItem];[self add:VIMLocalized(@"menu.take-screenshot", @"Take Screenshot…") action:@selector(takeScreenshot:) key:@"" to:self.viewMenu target:session];
+        [self.viewMenu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *perfItem=[self add:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showPerformanceMonitor:) key:@"p" to:self.viewMenu target:session];
+        perfItem.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
+        [self add:VIMLocalized(@"menu.take-screenshot", @"Take Screenshot…") action:@selector(takeScreenshot:) key:@"" to:self.viewMenu target:session];
     } else {
         for(NSUInteger i=0;i<2;i++){NSMenuItem *item=[self add:i?VIMLocalized(@"menu.compact-view", @"Compact View"):VIMLocalized(@"menu.expanded-view", @"Expanded View") action:@selector(setDensity:) key:@"" to:self.viewMenu target:self];item.tag=i;item.state=self.library.compact==(i==1)?NSControlStateValueOn:NSControlStateValueOff;}
         [self.viewMenu addItem:NSMenuItem.separatorItem];
@@ -147,6 +163,16 @@
         NSMenuItem *item=[self add:titles[i] action:NSSelectorFromString(selectors[i]) key:@"" to:actions target:session];item.image=VIMSystemSymbolImage(symbols[i],titles[i]);item.enabled=session!=nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
+#endif
+    }
+    if(session.supportsFirmwareBootMenu) {
+        NSString *fwTitle=session.supportsSeaBIOSBootMenu?
+            VIMLocalized(@"menu.start-to-bios-boot-menu", @"Start to BIOS Boot Menu"):
+            VIMLocalized(@"menu.start-to-uefi-firmware", @"Start to UEFI Firmware");
+        NSMenuItem *fwItem=[self add:fwTitle action:@selector(bootToUEFIFirmware:) key:@"" to:actions target:session];
+        fwItem.image=VIMSystemSymbolImage(@"cpu",fwTitle);fwItem.enabled=YES;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+        if(@available(macOS 27.0,*))fwItem.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif
     }
     [actions addItem:NSMenuItem.separatorItem];

@@ -5,9 +5,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) NSDictionary *configuration;
 @property(nonatomic, readonly) NSString *name;
 @property(nonatomic, readonly) NSString *guest;
+/// Windows Vista / Windows 7 / Windows Server 2022 guest.
+@property(nonatomic, readonly) BOOL windowsGuest;
 /// PassthroughOpenGL family; independent of developer instrumentation flags.
 @property(nonatomic, readonly) BOOL preMetalGuest;
 @property(nonatomic, readonly) BOOL passthroughOpenGLEnabled;
+/// Automatically run offline Tier-3 LLVM AOT optimization when shut down, idle, and on AC power (defaults to YES).
+@property(nonatomic, readonly) BOOL autoTier3AOTOnIdleAC;
 /// Explicit CLI-only legacy research session; never enables graphics setup.
 @property(nonatomic, readonly) BOOL openGLResearchGuest;
 @property(nonatomic, readonly) NSDictionary *editableConfiguration;
@@ -53,6 +57,15 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)importDisk:(NSURL *)disk guest:(NSString *)guest name:(NSString *)name
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram
     bootMedia:(NSURL *)bootMedia qemuImage:(NSURL *)qemuImage error:(NSError **)error;
+/// Creates a Windows virtual machine package (sparse qcow2 disk + VMware SVGA3D/Tools defaults) from a local ISO.
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB installerISO:(nullable NSURL *)installerISO
+    library:(NSURL *)library qemuImage:(NSURL *)qemuImage error:(NSError **)error;
++ (nullable instancetype)createWindowsGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
+    cores:(NSUInteger)cores memoryMiB:(NSUInteger)memoryMiB diskBus:(nullable NSString *)diskBus
+    installerISO:(nullable NSURL *)installerISO library:(NSURL *)library qemuImage:(NSURL *)qemuImage
+    error:(NSError **)error;
++ (NSData *)alignedXPMBRForDiskGiB:(NSUInteger)diskGiB;
 /// Creates an independent formatted disk and references shared installer media.
 + (nullable instancetype)createGuest:(NSString *)guest name:(NSString *)name diskGiB:(NSUInteger)diskGiB
     library:(NSURL *)library firmware:(NSURL *)firmware nvram:(NSURL *)nvram

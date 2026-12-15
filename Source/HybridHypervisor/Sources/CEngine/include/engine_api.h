@@ -95,6 +95,7 @@ typedef struct {
     uint32_t irq_shadow; // the returned RIP is still protected by STI or MOV SS
     uint64_t xcr0;
     uint64_t ymm_hi[16][2];
+    uint64_t dr[8];
 } EngineX86State;
 
 EngineHandle *engine_create(const EngineConfig *config, const EngineMachineOps *ops);
@@ -150,9 +151,15 @@ void engine_apic_fast_ipi_ptrs(EngineHandle *engine,
                                uint32_t **apic_ldr_out, uint32_t **apic_dfr_out);
 // Hybrid: publish constant/rarely-changing platform MSR values for EL1 RDMSR fast path.
 void engine_set_platform_msrs(EngineHandle *engine, uint64_t apic_base_msr, uint64_t core_thread_count);
+// Hybrid: mirror IA32_ARCH_CAPABILITIES (0x10A) and IA32_SPEC_CTRL (0x48) into EL1 fast path.
+void engine_set_spec_msrs(EngineHandle *engine, uint64_t arch_capabilities, uint64_t spec_ctrl);
+uint64_t engine_get_spec_ctrl(EngineHandle *engine);
 // Hybrid: shared pointers into VM-wide c0 HPET fast-read seqlock fields (read-only from EL1).
 void engine_hpet_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **enabled_out,
                            int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);
+// Hybrid: shared pointers into VM-wide c0 ACPI PM Timer fast-read seqlock fields (read-only from EL1).
+void engine_pmtmr_fast_ptrs(EngineHandle *engine, uint32_t **seq_out, uint32_t **port_out,
+                            int64_t **offset_ns_out, uint64_t **expire_ns_out, uint64_t **floor_tick_out);
 
 // While stopped. The guest's TSC in QEMU's terms: ns is the host's uptime clock plus ns_offset, TSC = ns + ns * num / den + tsc_offset.
 void engine_set_tsc(EngineHandle *engine, uint64_t ns_offset, uint64_t tsc_offset, uint64_t num, uint64_t den);
@@ -175,6 +182,8 @@ uint64_t engine_progress(EngineHandle *engine);
 void engine_debug_text(EngineHandle *engine, char *out, unsigned long size);
 
 // Static lookahead probe at a TCG fallback site (thread-safe, zero translator state mutation).
+// Scans the faulting instruction at `rip` plus up to `max_lookahead` subsequent instructions
+// in `code[0..code_len)` (skipping instruction 0 when counting lookahead_scanned/unsupported).
 typedef struct {
     bool current_decoded;          // true if instruction at rip had a valid x86 length (1..15)
     bool current_supported;        // true if CEngine natively translates instruction at rip
@@ -183,6 +192,7 @@ typedef struct {
     uint8_t lookahead_scanned;     // number of subsequent instructions decoded (0..max_lookahead)
     uint8_t lookahead_unsupported; // number of subsequent instructions not natively translatable by CEngine
     bool stopped_at_branch;        // stopped early on branch/call/ret/syscall/sysenter/int/iret/boundary
+    bool tight_loop_backedge;      // stopped on a short backward branch jumping back to <= rip
     bool truncated;                // ran out of readable bytes before scanning max_lookahead or branch
 } EngineFallbackProbe;
 
@@ -190,8 +200,21 @@ void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t c
                                      int cpl, bool compat, int max_lookahead,
                                      EngineFallbackProbe *out);
 
-// True if the instruction at rip is a privilege or CR3 boundary
-// (syscall, sysenter, sysret, sysexit, int, int3, iret, or mov cr3, reg).
+// Pure, thread-safe static lookahead helper starting directly at `code[0..len)` (guest `rip`).
+// Callers pass bytes starting right after the faulting instruction (or any linear code slice).
+// Decodes up to `max_insns` (1..16) without clobbering thread-local translator state
+// (`tr_compat`, `tr_cpl`, `tr_x87_resident`), stopping at control-flow / privilege boundaries
+// (jmp/jcc/jrcxz/call/ret/far/syscall/sysret/sysenter/sysexit/int/int3/iret/mov cr0|cr3|cr4/
+// hlt/ud2/vmfunc).
+// Returns:
+//    0  : all scanned instructions up to boundary or `max_insns` are natively supported by HVDBT.
+//   >0  : number of unsupported instructions found in the lookahead window (dense cluster).
+//   -1  : decode error / insufficient bytes (0 instructions decoded or invalid arguments).
+int engine_lookahead_supported(const uint8_t *code, size_t len, uint64_t rip,
+                               int cpl, bool compat, int max_insns);
+
+// True if the instruction at rip is a privilege, mode, or CR0/CR3/CR4 boundary
+// (syscall, sysenter, sysret, sysexit, int, int3, iret, far call/jmp/ret, or mov cr0/3/4, reg).
 bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code_len,
                                    int cpl, bool compat);
 
@@ -201,7 +224,7 @@ void engine_ctx_set_stop(void *ctx);
 void engine_ctx_set_irq_line(void *ctx, bool level);
 bool engine_ctx_has_fast_ipi(void *ctx);
 void engine_spin_hint(void);
-bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint64_t gpa, uint64_t bytes);
+bool engine_ctx_note_write(void *ctx, unsigned char *page_info, uint32_t *note_ring, uint64_t *note_summary, uint64_t gpa, uint64_t bytes);
 void *engine_test_shared_ram(uint64_t bytes);
 
 #ifdef __cplusplus

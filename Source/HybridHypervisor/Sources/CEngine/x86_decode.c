@@ -67,12 +67,6 @@ static const char *x87_rare(int esc, u8 m) {
     u8 r = m & 0xF8;
     switch (esc) {
         case 1:
-            switch (m) {
-                case 0xF1: return "x87: fyl2x";
-                case 0xF3: return "x87: fpatan";
-                case 0xF9: return "x87: fyl2xp1";
-                default: break;
-            }
             return r == 0xC0 || r == 0xC8 || m == 0xD0 || (m >= 0xE0 && m != 0xE2 && m != 0xE3 && m != 0xE6 && m != 0xE7 && m != 0xEF) ? NULL : "x87: reserved D9 form";
         case 2: return m < 0xE0 || m == 0xE9 ? NULL : "x87: reserved DA form";
         case 3: return m < 0xE0 || m == 0xE2 || m == 0xE3 || (m >= 0xE8 && m < 0xF8) ? NULL : "x87: reserved or 287 DB form";
@@ -246,14 +240,19 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 in->disp = *(i32 *)p;
                 p += 4;
             }
-        } else if (!tr_compat && opc >= 0xA0 && opc <= 0xA3 && !in->seg && !in->addr32) { // moffs: JavaScript's baseline code stores to fixed addresses this way
+        } else if (!tr_compat && opc >= 0xA0 && opc <= 0xA3) { // moffs64 (or moffs32 with 0x67), with optional FS:/GS: (e.g. Windows gs:[0x30] TEB/KPCR)
             w = (opc & 1) ? sz : 1;
             in->op = OP_MOV;
             in->memop = true;
             in->no_base = in->no_index = true;
             in->to_reg = opc < 0xA2;
-            in->disp = *(i64 *)p;
-            p += 8;
+            if (in->addr32) {
+                in->disp = (i64)(u64)(*(u32 *)p);
+                p += 4;
+            } else {
+                in->disp = *(i64 *)p;
+                p += 8;
+            }
         } else if (tr_compat && (opc == 0x9A || opc == 0xEA)) {
             in->op = OP_FAR;
             in->sub = opc == 0x9A ? 1 : 2;
@@ -266,11 +265,15 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             p += 2;
         } else if (tr_compat && opc == 0x63) {
             set_bad(in, "arpl");
-        } else if (tr_compat && (opc == 0x27 || opc == 0x2F || opc == 0x37 || opc == 0x3F || opc == 0xD4 || opc == 0xD5 || opc == 0xD6)) {
+        } else if (tr_compat && opc == 0xD5) {
+            in->op = OP_AAD;
+            in->writes = F_ARITH;
+            IMM(1);
+        } else if (tr_compat && (opc == 0x27 || opc == 0x2F || opc == 0x37 || opc == 0x3F || opc == 0xD4 || opc == 0xD6)) {
             set_bad(in, "BCD adjust or salc");
         } else if (tr_compat && (opc == 0x62 || opc == 0xCE)) {
             set_bad(in, "bound or into");
-        } else if (tr_compat && (opc == 0xC4 || opc == 0xC5) && (*p >> 6) != 3) {
+        } else if (tr_compat && (opc == 0xC4 || opc == 0xC5) && (p - b) < avail && (*p >> 6) != 3) {
             set_bad(in, "les or lds");
         } else if (opc < 0x40 && (opc & 7) < 6) {
             int form = opc & 7;
@@ -792,8 +795,9 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
             u8 m = *p++;
             in->op = OP_MOV_DR;
             in->to_reg = opc == 0x21;
+            in->rm_reg = true;
             in->rm = (m & 7) | ((rex & 1) << 3);
-            in->reg = ((m >> 3) & 7);
+            in->reg = ((m >> 3) & 7) | ((rex & 4) << 1);
         } else if (opc == 0x30) {
             in->op = OP_WRMSR;
         } else if (opc == 0x31) {
@@ -942,6 +946,18 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
                 MODRM();
                 in->op = OP_CLFLUSH;
                 in->memop = false;
+            } else if ((m >> 6) == 3 && last_mand == 0xF3 && s <= 3) {
+                // F3 0F AE /0../3: RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE (64-bit mode only; #UD with 0x66/LOCK/compat).
+                p++;
+                if (tr_compat || p66 || in->lock) {
+                    BADUD("fsgsbase invalid prefix or mode");
+                } else {
+                    in->op = OP_FSGSBASE;
+                    in->sub = (u8)s;
+                    in->rm_reg = true;
+                    in->rm = (m & 7) | ((rex & 1) << 3);
+                    w = (rex & 8) ? 8 : 4;
+                }
             } else
                 set_bad(in, "0F AE with a mandatory prefix");
         } else if (opc == 0xAF) {
@@ -1007,6 +1023,34 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
         }
     }
     (void)avail;
+    if (in->lock && in->op != OP_BAD && in->op != OP_UD) {
+        // Intel SDM Vol. 2A: LOCK (0xF0) is legal only on RMW memory-destination forms of
+        // ADD/ADC/AND/XOR/OR/SBB/SUB, INC/DEC, NEG/NOT, BTS/BTR/BTC, XCHG, XADD, CMPXCHG, CMPXCHG8B/16B.
+        bool lock_ok = false;
+        if (!in->rm_reg) {
+            switch (in->op) {
+                case OP_ALU:
+                    lock_ok = !in->to_reg && in->sub != ALU_CMP && in->sub != ALU_TEST;
+                    break;
+                case OP_INCDEC:
+                case OP_NOT:
+                case OP_NEG:
+                case OP_XCHG:
+                case OP_XADD:
+                case OP_CMPXCHG:
+                case OP_CMPXCHG8B:
+                    lock_ok = true;
+                    break;
+                case OP_BT:
+                    lock_ok = (in->sub != 0);
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (!lock_ok)
+            BADUD("illegal LOCK prefix");
+    }
     if (in->op == OP_JCC && in->cc >= 16)
         set_bad(in, "bad condition");
     if (tr_compat && p66 && (in->op == OP_JCC || in->op == OP_JMP || in->op == OP_CALL || in->op == OP_JRCXZ || in->op == OP_JMPI || in->op == OP_CALLI || in->op == OP_RET))
@@ -1738,14 +1782,30 @@ bool insn_is_terminator(const Insn *in) {
 
 /* ---- Static TCG fallback lookahead & privilege-boundary classification ---- */
 
+static bool x86_bytes_is_vmfunc(const u8 *code, int len) {
+    return code && len == 3 && code[0] == 0x0F && code[1] == 0x01 && code[2] == 0xD4;
+}
+
 static bool x86_decode_one_buf(u64 rip, const u8 *code, size_t avail,
                                bool compat, Insn *in, int *out_len) {
     if (!code || avail == 0) {
         *out_len = 0;
         return false;
     }
+    if (!compat && avail >= 15) {
+        memset(in, 0, __builtin_offsetof(Insn, ext));
+        in->rip = rip;
+        in->no_index = true;
+        if (fast_decode_scalar(rip, in, code, 15)) {
+            int flen = (int)(in->next - rip);
+            if (flen > 0 && flen <= 15) {
+                *out_len = flen;
+                return true;
+            }
+        }
+    }
     int n = (int)(avail > 15 ? 15 : avail);
-    u8 b[16] = {0};
+    u8 b[32] = {0};
     memcpy(b, code, (size_t)n);
 
     memset(in, 0, sizeof *in);
@@ -1772,6 +1832,11 @@ static bool x86_decode_one_buf(u64 rip, const u8 *code, size_t avail,
             *out_len = zlen;
             return true;
         }
+        if (in->op == OP_BAD && len > 0 && len <= n &&
+            (!in->why || strcmp(in->why, "FETCH_FAULT") != 0)) {
+            *out_len = len;
+            return true;
+        }
         *out_len = 0;
         return false;
     }
@@ -1789,9 +1854,10 @@ static bool x86_insn_is_priv_boundary(const Insn *in) {
         case OP_INT:
         case OP_INT3:
         case OP_IRET:
+        case OP_FAR:
             return true;
         case OP_MOV_CR:
-            return !in->to_reg && in->reg == 3;
+            return !in->to_reg && (in->reg == 0 || in->reg == 3 || in->reg == 4);
         default:
             return false;
     }
@@ -1802,7 +1868,6 @@ static bool x86_insn_is_priv_or_io(const Insn *in) {
         return true;
     switch (in->op) {
         case OP_HLT:
-        case OP_FAR:
         case OP_MOV_CR:
         case OP_MOV_DR:
         case OP_INVLPG:
@@ -1839,7 +1904,6 @@ static bool x86_insn_stops_lookahead(const Insn *in) {
         case OP_CALL:
         case OP_CALLI:
         case OP_RET:
-        case OP_FAR:
         case OP_HLT:
         case OP_UD:
             return true;
@@ -1848,7 +1912,20 @@ static bool x86_insn_stops_lookahead(const Insn *in) {
     }
 }
 
+static bool x86_insn_is_tight_backedge(const Insn *in, u64 anchor_rip, bool compat) {
+    if (in->op != OP_JCC && in->op != OP_JRCXZ && in->op != OP_JMP)
+        return false;
+    if (compat) {
+        u32 tgt = (u32)in->target;
+        u32 anc = (u32)anchor_rip;
+        return tgt <= anc && (anc - tgt) <= 128u;
+    }
+    return in->target <= anchor_rip && (anchor_rip - in->target) <= 128ULL;
+}
+
 static bool x86_sse_natively_supported(const Insn *in) {
+    if (in->sub != 0)
+        return true; /* emit_ssse3 / emit_sse41 natively translate all decoded sub!=0 forms */
     u8 opc = in->opc, pfx = in->pfx;
     bool intop = (opc >= 0x60 && opc <= 0x76) || (opc >= 0xD1 && opc <= 0xFE && opc != 0xE6);
 
@@ -1867,6 +1944,8 @@ static bool x86_sse_natively_supported(const Insn *in) {
         case 0x72:
         case 0x73:
             return in->rm_reg;
+        case 0x7E:
+            return pfx == 0x66 || pfx == 0xF3;
         case 0xC4:
             return pfx == 0x66;
         case 0xC5:
@@ -1883,11 +1962,12 @@ static bool x86_sse_natively_supported(const Insn *in) {
 static bool x86_insn_natively_supported(const Insn *in, bool compat) {
     switch (in->op) {
         case OP_BAD:
-        case OP_UD:
-        case OP_MOV_DR:
         case OP_HLT:
             return false;
+        case OP_UD:
+            return true; /* translated natively via svc(SVC_UD); stops lookahead as trap boundary */
         case OP_STRING:
+            return !(in->addr16 || in->seg);
         case OP_XLAT:
             return !((in->addr32 && !compat) || in->addr16 || in->seg);
         case OP_LEAVE:
@@ -1924,6 +2004,7 @@ void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t c
 
     bool saved_compat = tr_compat;
     int saved_cpl = tr_cpl;
+    bool saved_x87_res = tr_x87_resident;
     tr_compat = compat;
     tr_cpl = cpl;
 
@@ -1933,20 +2014,22 @@ void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t c
         out->truncated = true;
         tr_compat = saved_compat;
         tr_cpl = saved_cpl;
+        tr_x87_resident = saved_x87_res;
         return;
     }
 
     out->current_decoded = true;
     out->current_len = (uint8_t)cur_len;
     out->current_supported = x86_insn_natively_supported(&cur, compat);
-    out->current_is_priv_or_io = x86_insn_is_priv_or_io(&cur);
+    out->current_is_priv_or_io = x86_insn_is_priv_or_io(&cur) || x86_bytes_is_vmfunc(code, cur_len);
 
     size_t off = (size_t)cur_len;
     u64 scan_rip = rip + (u64)cur_len;
-    if (x86_insn_stops_lookahead(&cur)) {
+    if (x86_insn_stops_lookahead(&cur) || x86_bytes_is_vmfunc(code, cur_len)) {
         out->stopped_at_branch = true;
         tr_compat = saved_compat;
         tr_cpl = saved_cpl;
+        tr_x87_resident = saved_x87_res;
         return;
     }
 
@@ -1962,10 +2045,9 @@ void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t c
             break;
         }
         out->lookahead_scanned++;
-        if (x86_insn_stops_lookahead(&next_in)) {
-            /* Stop at control-flow / privilege boundaries; only count as unsupported if OP_UD/OP_HLT */
-            if (!x86_insn_natively_supported(&next_in, compat) && next_in.op != OP_HLT) {
-                out->lookahead_unsupported++;
+        if (x86_bytes_is_vmfunc(code + off, next_len) || x86_insn_stops_lookahead(&next_in)) {
+            if (x86_insn_is_tight_backedge(&next_in, rip, compat)) {
+                out->tight_loop_backedge = true;
             }
             out->stopped_at_branch = true;
             break;
@@ -1979,6 +2061,56 @@ void engine_probe_fallback_lookahead(uint64_t rip, const uint8_t *code, size_t c
 
     tr_compat = saved_compat;
     tr_cpl = saved_cpl;
+    tr_x87_resident = saved_x87_res;
+}
+
+int engine_lookahead_supported(const uint8_t *code, size_t len, uint64_t rip,
+                               int cpl, bool compat, int max_insns) {
+    if (!code || len == 0 || max_insns <= 0)
+        return -1;
+    if (max_insns > 16)
+        max_insns = 16;
+
+    bool saved_compat = tr_compat;
+    int saved_cpl = tr_cpl;
+    bool saved_x87_res = tr_x87_resident;
+    tr_compat = compat;
+    tr_cpl = cpl;
+
+    size_t off = 0;
+    u64 scan_rip = rip;
+    int scanned = 0;
+    int unsupported = 0;
+
+    for (int i = 0; i < max_insns; i++) {
+        if (off >= len)
+            break;
+        Insn in;
+        int ilen = 0;
+        if (!x86_decode_one_buf(scan_rip, code + off, len - off, compat, &in, &ilen)) {
+            if (scanned == 0) {
+                tr_compat = saved_compat;
+                tr_cpl = saved_cpl;
+                tr_x87_resident = saved_x87_res;
+                return -1;
+            }
+            break;
+        }
+        scanned++;
+        if (x86_bytes_is_vmfunc(code + off, ilen) || x86_insn_stops_lookahead(&in)) {
+            break;
+        }
+        if (!x86_insn_natively_supported(&in, compat)) {
+            unsupported++;
+        }
+        off += (size_t)ilen;
+        scan_rip += (u64)ilen;
+    }
+
+    tr_compat = saved_compat;
+    tr_cpl = saved_cpl;
+    tr_x87_resident = saved_x87_res;
+    return scanned == 0 ? -1 : unsupported;
 }
 
 bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code_len,
@@ -1987,6 +2119,7 @@ bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code
         return false;
     bool saved_compat = tr_compat;
     int saved_cpl = tr_cpl;
+    bool saved_x87_res = tr_x87_resident;
     tr_compat = compat;
     tr_cpl = cpl;
 
@@ -1996,5 +2129,6 @@ bool engine_is_priv_boundary_insn(uint64_t rip, const uint8_t *code, size_t code
 
     tr_compat = saved_compat;
     tr_cpl = saved_cpl;
-    return ok && x86_insn_is_priv_boundary(&in);
+    tr_x87_resident = saved_x87_res;
+    return ok && (x86_insn_is_priv_boundary(&in) || x86_bytes_is_vmfunc(code, len));
 }

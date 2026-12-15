@@ -1,0 +1,170 @@
+name: Build ChimeraVM (Apple Silicon via Linux Cross-Build)
+
+on:
+  push:
+    branches:
+      - '**'
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DXVK_COMMIT: '40e01640396d03f9fddeb697f5ee00ae893ecb75'
+  DXBC_SPIRV_COMMIT: 'bf14419e5fa7eacb817b7b632f03cb61d61bbad7'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-release:
+    name: Cross-Build & Package Apple Silicon AppKit Bundle (Ubuntu 26.04 ARM64)
+    runs-on: ubuntu-26.04-arm
+    container:
+      image: swift:6.4.3-resolute
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux cross-build toolchain & rcodesign
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential clang lld llvm ccache cmake meson ninja-build pkg-config \
+            python3 python3-pip python3-venv python3-pil librsvg2-bin \
+            nasm git curl jq zstd xz-utils \
+            zip unzip file patch cpio xorriso glslang-tools nodejs \
+            libxml2-dev libssl-dev zlib1g-dev ca-certificates
+          if ! command -v rcodesign >/dev/null 2>&1; then
+            RC_URL=$(curl -fsSL https://api.github.com/repos/indygreg/apple-platform-rs/releases \
+              | jq -r '[.[] | select(.tag_name | startswith("apple-codesign/"))][0].assets[] | select(.name | test("aarch64-unknown-linux-musl\\.tar\\.gz$")) | .browser_download_url')
+            curl -fsSL "$RC_URL" | tar -xz -C /tmp
+            mv /tmp/apple-codesign-*/rcodesign /usr/local/bin/rcodesign
+            chmod +x /usr/local/bin/rcodesign
+            rm -rf /tmp/apple-codesign-*
+          fi
+          uname -a
+          swift --version
+          clang --version | head -n 1
+          ld64.lld --version
+          llvm-install-name-tool --version | head -n 1
+          rcodesign --version
+
+      - name: Restore cached Apple SDK, Homebrew arm64 bottles, and aero-runtime
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cross-build/cross-cache/apple-pkg
+            .cross-build/cross-cache/brew-bottles
+            .cross-build/aero-runtime
+          key: linux-cross-deps-arm64-v3-${{ env.DXVK_COMMIT }}-${{ env.DXBC_SPIRV_COMMIT }}-${{ hashFiles('Source/vendor/wsishim/**', 'Source/patches/aero/**') }}
+          restore-keys: |
+            linux-cross-deps-arm64-v3-${{ env.DXVK_COMMIT }}-${{ env.DXBC_SPIRV_COMMIT }}-
+            linux-cross-deps-arm64-v3-
+            linux-cross-deps-arm64-v2-
+
+      - name: Restore rolling ccache
+        uses: actions/cache@v4
+        with:
+          path: .cross-build/cross-cache/ccache
+          key: linux-cross-ccache-arm64-v2-${{ github.sha }}
+          restore-keys: |
+            linux-cross-ccache-arm64-v2-
+
+      - name: Restore Swift Engine & SDK module cache
+        uses: actions/cache@v4
+        with:
+          path: .cross-build/cross-cache/swift-cache
+          key: linux-cross-swift-arm64-v1-${{ hashFiles('Source/HybridHypervisor/Sources/Engine/**/*.swift', 'Source/HybridHypervisor/Sources/CEngine/include/**') }}
+          restore-keys: |
+            linux-cross-swift-arm64-v1-
+
+      - name: Fetch official Apple MacOSX.sdk (~58 MiB CDN pkg, no Apple ID required)
+        run: |
+          set -euo pipefail
+          python3 Source/scripts/cross-linux/fetch-apple-sdk.py \
+            --out "/tmp/cb/apple-sdk" \
+            --cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/apple-pkg" \
+            --write-path-file "/tmp/cb/apple-sdk-path.txt"
+          SDK_PATH="$(cat /tmp/cb/apple-sdk-path.txt)"
+          echo "APPLE_MACOS_SDK=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "Using Apple CDN SDK: $SDK_PATH"
+
+      - name: Fetch Homebrew arm64 bottle sysroot from ghcr.io
+        run: |
+          set -euo pipefail
+          python3 Source/scripts/cross-linux/fetch-brew-sysroot.py \
+            --out "/tmp/cb/brew" \
+            --cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/brew-bottles"
+
+      - name: Stage optional XP VMware Tools ISO if provided
+        env:
+          VIM_XP_VMWARE_TOOLS_ISO_URL: ${{ secrets.VIM_XP_VMWARE_TOOLS_ISO_URL }}
+        run: |
+          set -euo pipefail
+          if [ -n "$VIM_XP_VMWARE_TOOLS_ISO_URL" ]; then
+            mkdir -p "/tmp/cb/guest-tools"
+            curl -fL "$VIM_XP_VMWARE_TOOLS_ISO_URL" -o "/tmp/cb/guest-tools/VMware-Tools-XP-winPreVista.iso"
+            echo "VIM_XP_VMWARE_TOOLS_ISO=/tmp/cb/guest-tools/VMware-Tools-XP-winPreVista.iso" >> "$GITHUB_ENV"
+          else
+            echo "Proprietary XP VMware Tools ISO URL not set; bundling open-source runtime only."
+          fi
+
+      - name: Cross-build HybridEngine, aero-runtime, QEMU, AppKit & package .zip/.dmg
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.cross-build/cross-cache/ccache"
+          export CCACHE_MAXSIZE="2G"
+          export CCACHE_COMPILERCHECK="content"
+          export CCACHE_SLOPPINESS="include_file_mtime,include_file_ctime,time_macros,pch_defines"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          mkdir -p "$CCACHE_DIR"
+          ccache -z || true
+          EXTRA_ARGS=()
+          if [ -n "${VIM_XP_VMWARE_TOOLS_ISO:-}" ] && [ -f "${VIM_XP_VMWARE_TOOLS_ISO}" ]; then
+            EXTRA_ARGS+=(--xp-vmware-tools-iso "${VIM_XP_VMWARE_TOOLS_ISO}")
+          fi
+          python3 Source/scripts/cross-linux/build-release-linux.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --sdk "$APPLE_MACOS_SDK" \
+            --brew-sysroot "/tmp/cb/brew" \
+            --aero-runtime "$GITHUB_WORKSPACE/.cross-build/aero-runtime" \
+            --swift-cache "$GITHUB_WORKSPACE/.cross-build/cross-cache/swift-cache" \
+            --work "/tmp/cb/work" \
+            --output-app "/tmp/cb/out/ChimeraVM.app" \
+            --dist "$GITHUB_WORKSPACE/.cross-build/dist" \
+            --jobs "$(nproc)" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+          ccache -s || true
+
+      - name: Run pure-Linux L1/L2/L3 verification suite
+        run: |
+          set -euo pipefail
+          python3 Source/scripts/cross-linux/verify-linux.py \
+            --app "/tmp/cb/out/ChimeraVM.app" \
+            --dist "$GITHUB_WORKSPACE/.cross-build/dist" \
+            --repo "$GITHUB_WORKSPACE" \
+            --work "/tmp/cb/work"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChimeraVM-arm64
+          path: |
+            .cross-build/dist/ChimeraVM-arm64.zip
+            .cross-build/dist/ChimeraVM-arm64.dmg
+            .cross-build/dist/SHA256SUMS

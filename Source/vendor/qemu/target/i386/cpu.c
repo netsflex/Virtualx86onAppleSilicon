@@ -23,6 +23,10 @@
 #include "qemu/qemu-print.h"
 #include "qemu/hw-version.h"
 #include "cpu.h"
+#include "host_freq.h"
+#ifndef CONFIG_USER_ONLY
+#include "accel/tcg/handoff.h"
+#endif
 #include "tcg/helper-tcg.h"
 #include "exec/translation-block.h"
 #include "system/hvf.h"
@@ -53,6 +57,9 @@
 #endif
 #include "system/qtest.h"
 #include "tcg/tcg-cpu.h"
+#ifndef CONFIG_USER_ONLY
+#include "accel/tcg/handoff.h"
+#endif
 
 #include "disas/capstone.h"
 #include "cpu-internal.h"
@@ -997,19 +1004,16 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
           CPUID_7_0_ECX_LA57 | CPUID_7_0_ECX_PKS | CPUID_7_0_ECX_VAES | \
           TCG_7_0_ECX_RDPID)
 
-#if defined CONFIG_USER_ONLY
 #define CPUID_7_0_EDX_KERNEL_FEATURES (CPUID_7_0_EDX_SPEC_CTRL | \
-          CPUID_7_0_EDX_ARCH_CAPABILITIES | CPUID_7_0_EDX_SPEC_CTRL_SSBD)
-#else
-#define CPUID_7_0_EDX_KERNEL_FEATURES 0
-#endif
+          CPUID_7_0_EDX_STIBP | CPUID_7_0_EDX_ARCH_CAPABILITIES | \
+          CPUID_7_0_EDX_SPEC_CTRL_SSBD)
 #define TCG_7_0_EDX_FEATURES (CPUID_7_0_EDX_FSRM | CPUID_7_0_EDX_KERNEL_FEATURES)
 
 #define TCG_7_1_EAX_FEATURES (CPUID_7_1_EAX_FZRM | CPUID_7_1_EAX_FSRS | \
           CPUID_7_1_EAX_FSRC | CPUID_7_1_EAX_CMPCCXADD)
 #define TCG_7_1_ECX_FEATURES 0
 #define TCG_7_1_EDX_FEATURES 0
-#define TCG_7_2_EDX_FEATURES 0
+#define TCG_7_2_EDX_FEATURES (CPUID_7_2_EDX_BHI_CTRL | CPUID_7_2_EDX_MCDT_NO)
 #define TCG_APM_FEATURES 0
 #define TCG_6_EAX_FEATURES CPUID_6_EAX_ARAT
 #define TCG_XSAVE_FEATURES (CPUID_XSAVE_XSAVEOPT | CPUID_XSAVE_XGETBV1)
@@ -1603,7 +1607,7 @@ FeatureWordInfo feature_word_info[FEATURE_WORDS] = {
          > on any user-mode operation, and warnings about unsupported
          * features do not matter.
          */
-        .tcg_features = ~0U,
+        .tcg_features = ~0ULL,
     },
     [FEAT_CORE_CAPABILITY] = {
         .type = MSR_FEATURE_WORD,
@@ -8256,6 +8260,11 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w)
         }
     } else if (tcg_enabled() || qtest_enabled()) {
         r = wi->tcg_features;
+#ifndef CONFIG_USER_ONLY
+        if (w == FEAT_7_1_EAX && tcg_handoff) {
+            r |= CPUID_7_1_EAX_AVX_VNNI;
+        }
+#endif
     } else {
         return ~0;
     }
@@ -8933,6 +8942,12 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
         *eax = env->features[FEAT_6_EAX];
         *ebx = 0;
         *ecx = 0;
+#ifndef CONFIG_USER_ONLY
+        if (tcg_enabled() && tcg_handoff && env->user_tsc_khz == 0 &&
+            x86_host_freq_max_mhz() > 0) {
+            *ecx |= CPUID_6_ECX_APERF_MPERF;
+        }
+#endif
         *edx = 0;
         break;
     case 7:
@@ -9041,8 +9056,11 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *ecx = env->features[FEAT_XSAVE_XSS_LO];
             *edx = env->features[FEAT_XSAVE_XSS_HI];
         } else if (count < ARRAY_SIZE(x86_ext_save_areas)) {
-            const ExtSaveArea *esa = &x86_ext_save_areas[count];
-            if ((env->features[FEAT_XSAVE_XCR0_LO] | env->features[FEAT_XSAVE_XSS_LO]) & (1U << count)) {
+            uint64_t xstate = x86_cpu_xsave_xcr0_components(cpu) |
+                              x86_cpu_xsave_xss_components(cpu);
+            if (xstate & (1ULL << count)) {
+                const ExtSaveArea *esa = &x86_ext_save_areas[count];
+
                 *eax = esa->size;
                 *ebx = esa->offset;
                 *ecx = esa->ecx;
@@ -9133,6 +9151,43 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
             *eax = INTEL_PT_MTC_BITMAP | INTEL_PT_ADDR_RANGES_NUM;
             *ebx = INTEL_PT_PSB_BITMAP | INTEL_PT_CYCLE_BITMAP;
         }
+        break;
+    }
+    case 0x15:
+        /* Time Stamp Counter and Nominal Core Crystal Clock Leaf */
+        if (tcg_enabled() && !kvm_enabled() && !hvf_enabled()) {
+#ifndef CONFIG_USER_ONLY
+            x86_host_freq_get_cpuid15(env->user_tsc_khz, eax, ebx, ecx, edx);
+#else
+            uint32_t crystal_hz = env->user_tsc_khz > 0
+                ? (uint32_t)((uint64_t)env->user_tsc_khz * 1000ULL)
+                : 1000000000u;
+            *eax = 1;
+            *ebx = 1;
+            *ecx = crystal_hz;
+            *edx = 0;
+#endif
+        } else {
+            *eax = 0;
+            *ebx = 0;
+            *ecx = 0;
+            *edx = 0;
+        }
+        break;
+    case 0x16: {
+        /* Processor Frequency Information Leaf (in MHz) */
+        uint32_t base_mhz = 0;
+        uint32_t max_mhz = 0;
+#ifndef CONFIG_USER_ONLY
+        if (tcg_enabled() && !kvm_enabled() && !hvf_enabled() &&
+            env->user_tsc_khz == 0) {
+            x86_host_freq_get_cpuid16(&base_mhz, &max_mhz);
+        }
+#endif
+        *eax = base_mhz & 0xffffu;
+        *ebx = max_mhz & 0xffffu;
+        *ecx = max_mhz > 0 ? 100u : 0u; /* Bus frequency = 100 MHz */
+        *edx = 0;
         break;
     }
     case 0x1C: /* Last Branch Records Information Leaf */
@@ -10319,6 +10374,75 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
             goto out;
         }
     }
+
+#if !defined(CONFIG_USER_ONLY)
+    {
+        const char *hvdbt_env = getenv("LC_HVDBT");
+        if (hvdbt_env && strcmp(hvdbt_env, "1") == 0 &&
+            (env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_LM)) {
+            /*
+             * HVDBT runs guest code in ARM64 EL0 under the EL1 Monitor:
+             * 1. Mask CR4-activating features unsupported by EL1 (SMAP/PKU/PKS/LA57/CET)
+             *    so stock Linux/Windows kernels on -cpu Haswell/Skylake/max never bounce to TCG.
+             * 2. Advertise native EL0 FSGSBASE and EL1 UMIP.
+             * 3. Advertise Intel hardware vulnerability immunity bits in IA32_ARCH_CAPABILITIES
+             *    (RDCL_NO, IBRS_ALL, SKIP_L1DFL_VMENTRY, SSB_NO, MDS_NO, PSCHANGE_MC_NO, TAA_NO,
+             *    SBDR/FBSDP/PSDP_NO, BHI_NO, PBRSB_NO, GDS_NO, RFDS_NO, ITS_NO; RSBA stays 0)
+             *    so Linux automatically runs without KPTI/Retpoline/VERW and Windows disables
+             *    redundant KVA Shadow (HVDBT already isolates Ring-0 and Ring-3 into separate
+             *    ARM64 Stage-1 Views/ASIDs). Opt out with LC_HVDBT_STRICT_MITIGATIONS=1.
+             */
+            env->features[FEAT_7_0_EBX] &= ~CPUID_7_0_EBX_SMAP;
+            env->features[FEAT_7_0_ECX] &= ~(CPUID_7_0_ECX_PKU | CPUID_7_0_ECX_OSPKE |
+                                             CPUID_7_0_ECX_PKS | CPUID_7_0_ECX_LA57 |
+                                             CPUID_7_0_ECX_CET_SHSTK);
+            env->features[FEAT_7_0_EDX] &= ~CPUID_7_0_EDX_CET_IBT;
+
+            const char *no_fsgs = getenv("LC_HVDBT_NO_FSGSBASE");
+            if (!no_fsgs || strcmp(no_fsgs, "1") != 0) {
+                env->features[FEAT_7_0_EBX] |= CPUID_7_0_EBX_FSGSBASE;
+            }
+            const char *no_umip = getenv("LC_HVDBT_NO_UMIP");
+            if (!no_umip || strcmp(no_umip, "1") != 0) {
+                env->features[FEAT_7_0_ECX] |= CPUID_7_0_ECX_UMIP;
+            }
+
+            const char *strict_mit = getenv("LC_HVDBT_STRICT_MITIGATIONS");
+            if (!strict_mit || strcmp(strict_mit, "1") != 0) {
+                const uint64_t hvdbt_arch_cap_immunity =
+                    (1ULL << 0)  | /* RDCL_NO (Meltdown / KPTI / KVA Shadow) */
+                    (1ULL << 1)  | /* IBRS_ALL (eIBRS -> disables Retpoline) */
+                    (1ULL << 3)  | /* SKIP_L1DFL_VMENTRY */
+                    (1ULL << 4)  | /* SSB_NO */
+                    (1ULL << 5)  | /* MDS_NO (disables VERW buffer clear) */
+                    (1ULL << 6)  | /* PSCHANGE_MC_NO */
+                    (1ULL << 8)  | /* TAA_NO */
+                    (1ULL << 13) | /* SBDR_SSDP_NO */
+                    (1ULL << 14) | /* FBSDP_NO */
+                    (1ULL << 15) | /* PSDP_NO */
+                    (1ULL << 20) | /* BHI_NO */
+                    (1ULL << 24) | /* PBRSB_NO */
+                    (1ULL << 26) | /* GDS_NO */
+                    (1ULL << 27) | /* RFDS_NO */
+                    (1ULL << 62);  /* ITS_NO (Indirect Target Selection) */
+                env->features[FEAT_7_0_EDX] |=
+                    CPUID_7_0_EDX_SPEC_CTRL | CPUID_7_0_EDX_STIBP |
+                    CPUID_7_0_EDX_ARCH_CAPABILITIES | CPUID_7_0_EDX_SPEC_CTRL_SSBD;
+                env->features[FEAT_7_2_EDX] |=
+                    CPUID_7_2_EDX_BHI_CTRL | CPUID_7_2_EDX_MCDT_NO;
+                if (env->cpuid_level_func7 < 2 || env->cpuid_level_func7 == UINT32_MAX) {
+                    env->cpuid_level_func7 = 2;
+                }
+                env->features[FEAT_ARCH_CAPABILITIES] =
+                    (env->features[FEAT_ARCH_CAPABILITIES] | hvdbt_arch_cap_immunity) &
+                    ~(1ULL << 2); /* RSBA must remain 0 */
+            }
+            if (env->cpuid_level < 7) {
+                env->cpuid_level = 7;
+            }
+        }
+    }
+#endif
 
     /* On AMD CPUs, some CPUID[8000_0001].EDX bits must match the bits on
      * CPUID[1].EDX.

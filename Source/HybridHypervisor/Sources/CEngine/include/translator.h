@@ -49,6 +49,13 @@ typedef struct {
 
 void tr_init(const TrConfig *config);
 
+// Per-vCPU paging mode bits for host instruction-fetch walks and block keying (thread-local on the calling vCPU thread).
+#define TR_WALK_LEGACY32 (1U << 0) // EFER.LMA == 0 (32-bit legacy protected mode)
+#define TR_WALK_PAE      (1U << 1) // CR4.PAE == 1
+#define TR_WALK_PSE      (1U << 2) // CR4.PSE == 1
+#define TR_WALK_NXE      (1U << 3) // EFER.NXE == 1
+void tr_set_walk_mode(uint32_t flags);
+
 // Translates x86 `rip` in the given view. `cr3` and `cpl` describe the view. With `single` the block is exactly one
 // instruction, never registered for lookup: it runs once after a self-modifying write.
 TrResult tr_translate(int view, uint64_t cr3, int cpl, bool compat, uint64_t rip, bool single);
@@ -104,6 +111,7 @@ typedef struct {
     uint64_t invalidated;
     uint64_t translate_ns;
     uint64_t killed[KILL_KINDS], killed_unmoved[KILL_KINDS], kill_calls[KILL_KINDS];
+    uint64_t map_rebuilds;
     // Cold blocks at a rip and frame some earlier block already covers, live in another view or dead with the frame unchanged:
     // what translations keyed by frame would have saved. Looks at only the first few blocks on the frame, so these are lower bounds.
     uint64_t again_live, again_dead, reused, call_tails, jump_tails;

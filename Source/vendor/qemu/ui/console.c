@@ -35,7 +35,6 @@
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/option.h"
-#include "qemu/thread.h"
 #include "chardev/char.h"
 #include "trace.h"
 #include "system/memory.h"
@@ -68,10 +67,8 @@ OBJECT_DEFINE_TYPE(QemuGraphicConsole, qemu_graphic_console, QEMU_GRAPHIC_CONSOL
 struct DisplayState {
     QEMUTimer *gui_timer;
     uint64_t last_update;
-    uint64_t update_interval;
     int64_t last_update_ns;
-    int64_t next_update_ns;
-    uint64_t update_interval_ns;
+    uint64_t update_interval;
     bool refreshing;
     bool initialized;
 
@@ -103,12 +100,9 @@ void qemu_console_notify(QemuConsoleEventType type, QemuConsole *con)
 
 static void gui_update(void *opaque)
 {
-    uint64_t interval_ns = (uint64_t)GUI_REFRESH_INTERVAL_IDLE * 1000000ULL;
-    uint64_t dcl_interval_ns;
-    uint64_t interval_ms;
-    int64_t now_ns;
-    int64_t step_ns;
-    int64_t target_ns;
+    uint64_t interval = GUI_REFRESH_INTERVAL_IDLE;
+    uint64_t dcl_interval;
+    uint64_t interval_ns = UINT64_MAX;
     DisplayState *ds = opaque;
     DisplayChangeListener *dcl;
 
@@ -117,43 +111,20 @@ static void gui_update(void *opaque)
     ds->refreshing = false;
 
     QLIST_FOREACH(dcl, &ds->listeners, next) {
-        if (dcl->update_interval_ns) {
-            dcl_interval_ns = dcl->update_interval_ns;
-        } else {
-            dcl_interval_ns = (uint64_t)(dcl->update_interval ?
-                dcl->update_interval : GUI_REFRESH_INTERVAL_DEFAULT) * 1000000ULL;
-        }
-        if (interval_ns > dcl_interval_ns) {
-            interval_ns = dcl_interval_ns;
+        if (dcl->update_interval_ns && dcl->update_interval_ns < interval_ns)
+            interval_ns = dcl->update_interval_ns;
+        dcl_interval = dcl->update_interval ?
+            dcl->update_interval : GUI_REFRESH_INTERVAL_DEFAULT;
+        if (interval > dcl_interval) {
+            interval = dcl_interval;
         }
     }
-    interval_ms = MAX(1ULL, (interval_ns + 500000ULL) / 1000000ULL);
-    if (ds->update_interval != interval_ms) {
-        ds->update_interval = interval_ms;
-        trace_console_refresh(interval_ms);
+    if (ds->update_interval != interval) {
+        ds->update_interval = interval;
+        trace_console_refresh(interval);
     }
-    ds->update_interval_ns = interval_ns;
-
-    now_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    ds->last_update_ns = now_ns;
-    ds->last_update = (uint64_t)now_ns / 1000000ULL;
-
-    /*
-     * Phase-lock the GUI timer to the host scanout period (e.g. 13.3335 ms
-     * at 75 Hz instead of truncated 13 ms + handler latency drift).
-     */
-    step_ns = (int64_t)interval_ns;
-    if (ds->next_update_ns <= 0 ||
-        (now_ns - ds->next_update_ns) > step_ns * 2) {
-        target_ns = now_ns + step_ns;
-    } else {
-        target_ns = ds->next_update_ns + step_ns;
-        if ((target_ns - now_ns) < (step_ns / 4)) {
-            target_ns = now_ns + step_ns;
-        }
-    }
-    ds->next_update_ns = target_ns;
-    timer_mod_ns(ds->gui_timer, target_ns);
+    ds->last_update = (ds->last_update_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME)) / 1000000ULL;
+    timer_mod_ns(ds->gui_timer, ds->last_update_ns + MIN(interval_ns, interval * 1000000ULL));
 }
 
 static void gui_setup_refresh(DisplayState *ds)
@@ -168,14 +139,12 @@ static void gui_setup_refresh(DisplayState *ds)
     }
 
     if (need_timer && ds->gui_timer == NULL) {
-        ds->next_update_ns = 0;
         ds->gui_timer = timer_new_ns(QEMU_CLOCK_REALTIME, gui_update, ds);
         timer_mod_ns(ds->gui_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
     }
     if (!need_timer && ds->gui_timer != NULL) {
         timer_free(ds->gui_timer);
         ds->gui_timer = NULL;
-        ds->next_update_ns = 0;
     }
 }
 
@@ -645,10 +614,13 @@ void qemu_console_set_display_gl_ctx(QemuConsole *con, DisplayGLCtx *gl)
 static void
 dcl_set_graphic_cursor(DisplayChangeListener *dcl, QemuGraphicConsole *con)
 {
-    if (con && con->cursor && dcl->ops->dpy_cursor_define) {
+    if (!con || !con->cursor) {
+        return;
+    }
+    if (dcl->ops->dpy_cursor_define) {
         dcl->ops->dpy_cursor_define(dcl, con->cursor);
     }
-    if (con && dcl->ops->dpy_mouse_set) {
+    if (dcl->ops->dpy_mouse_set) {
         dcl->ops->dpy_mouse_set(dcl, con->cursor_x, con->cursor_y, con->cursor_on);
     }
 }
@@ -686,39 +658,23 @@ void qemu_console_register_listener(QemuConsole *con,
     vt100_update_cursor();
 }
 
-static void console_listener_apply_refresh(DisplayChangeListener *dcl,
-                                           uint64_t interval_ms,
-                                           uint64_t interval_ns)
-{
-    DisplayState *ds = dcl->ds;
-    uint64_t cur_ns = ds->update_interval_ns ? ds->update_interval_ns :
-        ds->update_interval * 1000000ULL;
-
-    dcl->update_interval = interval_ms;
-    dcl->update_interval_ns = interval_ns;
-    if (!ds->refreshing && ds->gui_timer != NULL &&
-        interval_ns > 0 && cur_ns > interval_ns) {
-        int64_t base_ns = ds->last_update_ns > 0 ? ds->last_update_ns :
-            qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        ds->next_update_ns = base_ns + (int64_t)interval_ns;
-        timer_mod_ns(ds->gui_timer, ds->next_update_ns);
-    }
-}
-
 void qemu_console_listener_set_refresh(DisplayChangeListener *dcl,
                                        uint64_t interval)
 {
-    console_listener_apply_refresh(dcl, interval,
-                                   interval ? interval * 1000000ULL : 0);
+    DisplayState *ds = dcl->ds;
+
+    dcl->update_interval = interval;
+    if (!ds->refreshing && ds->update_interval > interval) {
+        timer_mod(ds->gui_timer, ds->last_update + interval);
+    }
 }
 
-void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl,
-                                          uint64_t interval_ns)
+void qemu_console_listener_set_refresh_ns(DisplayChangeListener *dcl, uint64_t ns)
 {
-    uint64_t interval_ms = interval_ns ?
-        MAX(1ULL, (interval_ns + 500000ULL) / 1000000ULL) : 0;
-
-    console_listener_apply_refresh(dcl, interval_ms, interval_ns);
+    DisplayState *ds = dcl->ds;
+    dcl->update_interval = (dcl->update_interval_ns = ns) ? (ns + 999999ULL) / 1000000ULL : 0;
+    if (ns && !ds->refreshing && ds->gui_timer && (!ds->update_interval || ns < ds->update_interval * 1000000ULL))
+        timer_mod_ns(ds->gui_timer, (ds->last_update_ns ?: qemu_clock_get_ns(QEMU_CLOCK_REALTIME)) + (int64_t)ns);
 }
 
 /*
@@ -992,6 +948,10 @@ void qemu_console_set_cursor(QemuConsole *c, QEMUCursor *cursor)
     DisplayState *s = c->ds;
     DisplayChangeListener *dcl;
 
+    if (!cursor) {
+        qemu_console_clear_cursor(c);
+        return;
+    }
     cursor_unref(con->cursor);
     con->cursor = cursor_ref(cursor);
     QLIST_FOREACH(dcl, &s->listeners, next) {
@@ -1000,6 +960,27 @@ void qemu_console_set_cursor(QemuConsole *c, QEMUCursor *cursor)
         }
         if (dcl->ops->dpy_cursor_define) {
             dcl->ops->dpy_cursor_define(dcl, cursor);
+        }
+    }
+}
+
+void qemu_console_clear_cursor(QemuConsole *c)
+{
+    QemuGraphicConsole *con = QEMU_GRAPHIC_CONSOLE(c);
+    DisplayState *s = c->ds;
+    DisplayChangeListener *dcl;
+
+    cursor_unref(con->cursor);
+    con->cursor = NULL;
+    con->cursor_on = false;
+    QLIST_FOREACH(dcl, &s->listeners, next) {
+        if (c != dcl->con) {
+            continue;
+        }
+        if (dcl->ops->dpy_cursor_clear) {
+            dcl->ops->dpy_cursor_clear(dcl);
+        } else if (dcl->ops->dpy_mouse_set) {
+            dcl->ops->dpy_mouse_set(dcl, con->cursor_x, con->cursor_y, false);
         }
     }
 }
@@ -1604,209 +1585,4 @@ void qemu_display_help(void)
            "   -display backend,option=value,option=value...\n"
            "For a short list of the suboptions for each display, see the "
            "top-level -help output; more detail is in the documentation.\n");
-}
-
-static const QemuVDAgentOps *qemu_vdagent_ops;
-
-void qemu_vdagent_register_ops(const QemuVDAgentOps *ops)
-{
-    qemu_vdagent_ops = ops;
-}
-
-int qemu_vdagent_send_file(const char *path)
-{
-    if (!qemu_vdagent_ops || !qemu_vdagent_ops->send_file) {
-        return -ENOTSUP;
-    }
-    return qemu_vdagent_ops->send_file(path);
-}
-
-int qemu_vdagent_set_monitors_config(uint32_t width, uint32_t height)
-{
-    if (!qemu_vdagent_ops || !qemu_vdagent_ops->set_monitors_config) {
-        return -ENOTSUP;
-    }
-    return qemu_vdagent_ops->set_monitors_config(width, height);
-}
-
-bool qemu_vdagent_monitors_config_supported(void)
-{
-    if (!qemu_vdagent_ops || !qemu_vdagent_ops->monitors_config_supported) {
-        return false;
-    }
-    return qemu_vdagent_ops->monitors_config_supported();
-}
-
-static const QemuMetalZcOps *qemu_metal_zc_ops;
-static QemuMetalZcNotifyFn qemu_metal_zc_notify_cb;
-static bool qemu_metal_zc_frontend_is_ready;
-
-void qemu_metal_zc_register_ops(const QemuMetalZcOps *ops)
-{
-    QemuMetalZcNotifyFn cb;
-
-    qatomic_set(&qemu_metal_zc_ops, ops);
-    cb = qatomic_read(&qemu_metal_zc_notify_cb);
-    if (ops && ops->set_notify_cb && cb) {
-        ops->set_notify_cb(cb);
-    }
-}
-
-void qemu_metal_zc_set_frontend_ready(bool ready)
-{
-    qatomic_set(&qemu_metal_zc_frontend_is_ready, ready);
-}
-
-bool qemu_metal_zc_frontend_ready(void)
-{
-    return qatomic_read(&qemu_metal_zc_frontend_is_ready);
-}
-
-bool qemu_metal_zc_is_active(void)
-{
-    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
-    if (!ops || !ops->is_active) {
-        return false;
-    }
-    return ops->is_active();
-}
-
-bool qemu_metal_zc_has_new_frame(uint64_t last_presented_seq)
-{
-    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
-    if (!ops || !ops->has_new_frame) {
-        return false;
-    }
-    return ops->has_new_frame(last_presented_seq);
-}
-
-bool qemu_metal_zc_acquire_mtl_texture(int expected_w, int expected_h,
-                                       void **out_mtl_tex, uint32_t *out_w,
-                                       uint32_t *out_h, uint64_t *out_seq)
-{
-    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
-    if (!ops || !ops->acquire_mtl_texture) {
-        return false;
-    }
-    return ops->acquire_mtl_texture(expected_w, expected_h, out_mtl_tex,
-                                    out_w, out_h, out_seq);
-}
-
-void qemu_metal_zc_release_mtl_texture(void *mtl_tex)
-{
-    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
-    if (ops && ops->release_mtl_texture) {
-        ops->release_mtl_texture(mtl_tex);
-    }
-}
-
-void qemu_metal_zc_record_present(uint64_t elapsed_us)
-{
-    const QemuMetalZcOps *ops = qatomic_read(&qemu_metal_zc_ops);
-    if (ops && ops->record_present) {
-        ops->record_present(elapsed_us);
-    }
-}
-
-void qemu_metal_zc_set_notify_cb(QemuMetalZcNotifyFn cb)
-{
-    const QemuMetalZcOps *ops;
-
-    qatomic_set(&qemu_metal_zc_notify_cb, cb);
-    ops = qatomic_read(&qemu_metal_zc_ops);
-    if (ops && ops->set_notify_cb) {
-        ops->set_notify_cb(cb);
-    }
-}
-
-static QemuSpin qemu_host_vsync_spin;
-static QemuHostVsyncCb qemu_host_vsync_cb;
-static void *qemu_host_vsync_opaque;
-static QemuHostVsyncArmFn qemu_host_vsync_arm_fn;
-static bool qemu_host_vsync_armed;
-static uint32_t qemu_host_vsync_source_hz;
-static QemuHostVsyncRefreshCb qemu_host_vsync_refresh_cb;
-static void *qemu_host_vsync_refresh_opaque;
-
-void qemu_host_vsync_register_consumer(QemuHostVsyncCb cb, void *opaque)
-{
-    qemu_spin_lock(&qemu_host_vsync_spin);
-    qemu_host_vsync_cb = cb;
-    qemu_host_vsync_opaque = opaque;
-    qemu_spin_unlock(&qemu_host_vsync_spin);
-}
-
-void qemu_host_vsync_set_armed(bool armed)
-{
-    QemuHostVsyncArmFn arm_fn;
-
-    qatomic_set(&qemu_host_vsync_armed, armed);
-    arm_fn = qatomic_read(&qemu_host_vsync_arm_fn);
-    if (arm_fn != NULL) {
-        arm_fn(armed);
-    }
-}
-
-bool qemu_host_vsync_is_armed(void)
-{
-    return qatomic_read(&qemu_host_vsync_armed);
-}
-
-void qemu_host_vsync_register_source(QemuHostVsyncArmFn arm_fn)
-{
-    qatomic_set(&qemu_host_vsync_arm_fn, arm_fn);
-    if (arm_fn != NULL && qatomic_read(&qemu_host_vsync_armed)) {
-        arm_fn(true);
-    }
-}
-
-bool qemu_host_vsync_has_source(void)
-{
-    return qatomic_read(&qemu_host_vsync_arm_fn) != NULL;
-}
-
-void qemu_host_vsync_notify(void)
-{
-    if (!qatomic_read(&qemu_host_vsync_armed)) {
-        return;
-    }
-    qemu_spin_lock(&qemu_host_vsync_spin);
-    if (qemu_host_vsync_cb != NULL) {
-        qemu_host_vsync_cb(qemu_host_vsync_opaque);
-    }
-    qemu_spin_unlock(&qemu_host_vsync_spin);
-}
-
-void qemu_host_vsync_set_source_hz(uint32_t hz)
-{
-    qatomic_set(&qemu_host_vsync_source_hz, hz);
-}
-
-uint32_t qemu_host_vsync_get_source_hz(void)
-{
-    return qatomic_read(&qemu_host_vsync_source_hz);
-}
-
-void qemu_host_vsync_register_refresh_consumer(QemuHostVsyncRefreshCb cb,
-                                               void *opaque)
-{
-    qemu_spin_lock(&qemu_host_vsync_spin);
-    qemu_host_vsync_refresh_cb = cb;
-    qemu_host_vsync_refresh_opaque = opaque;
-    qemu_spin_unlock(&qemu_host_vsync_spin);
-}
-
-void qemu_host_vsync_notify_refresh_change(uint32_t new_hz, uint32_t old_hz,
-                                           bool immediate)
-{
-    QemuHostVsyncRefreshCb cb;
-    void *opaque;
-
-    qemu_spin_lock(&qemu_host_vsync_spin);
-    cb = qemu_host_vsync_refresh_cb;
-    opaque = qemu_host_vsync_refresh_opaque;
-    qemu_spin_unlock(&qemu_host_vsync_spin);
-    if (cb != NULL) {
-        cb(opaque, new_hz, old_hz, immediate);
-    }
 }

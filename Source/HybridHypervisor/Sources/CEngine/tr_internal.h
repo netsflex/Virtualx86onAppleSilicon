@@ -128,11 +128,12 @@ enum {
     OP_FXRSTOR,
     OP_X87, // sub: low three bits of the escape byte, 8 for fwait. opc: the modrm byte
     OP_EXT, // Zydis-decoded extended ISA (BMI1/BMI2/ADX/SHA-NI/AVX/AVX2/FMA/XGETBV) -> emit_ext.c
-    OP_RDFSGS_UNUSED,
+    OP_FSGSBASE, // sub: 0 rdfsbase, 1 rdgsbase, 2 wrfsbase, 3 wrgsbase (64-bit mode only, gated by CR4.FSGSBASE)
     OP_PUSHA, // sub 0 pushad, 1 popad
     OP_SYSENTER,
     OP_SYSEXIT,
     OP_FAR, // sub 0 retf, 1 call, 2 jmp. has_imm: direct, imm the offset, disp the selector
+    OP_AAD, // 32-bit BCD adjust before division (D5 imm8)
 };
 
 enum { EXT_OP_NONE = 0, EXT_OP_GPR = 1, EXT_OP_VEC = 2, EXT_OP_MEM = 3, EXT_OP_IMM = 4 };
@@ -175,18 +176,23 @@ bool insn_is_terminator(const Insn *in);
 extern _Thread_local u32 *tr_cc; // write cursor
 extern bool tr_precise_flags, tr_has_tzcnt, tr_hybrid, tr_no_bulk_rep;
 extern bool tr_fpcr_merges_scalar;
-extern bool tr_has_isa_dp, tr_has_isa_i8mm;
+extern bool tr_has_isa_dp, tr_has_isa_i8mm, tr_has_isa_cssc;
 extern bool tr_opt_hw_popcnt, tr_opt_inline_pic;
 extern bool tr_opt_dead_ymm_zero, tr_opt_sdot_gemm;
 extern bool tr_opt_sha1, tr_opt_mxcsr;
+extern bool tr_opt_pmovmskb_shrn, tr_opt_const_pext, tr_opt_rmif_adx;
 extern _Thread_local u16 tr_dead_ymm_hi_mask;
 extern _Thread_local u16 tr_sha1_rev_mask;
 extern _Thread_local u64 tr_ad_page;
 extern _Thread_local u16 tr_zext8, tr_zext16;
+extern _Thread_local u16 tr_const_gpr_mask;
+extern _Thread_local u64 tr_const_gpr_val[16];
 extern bool tr_opt_peep, tr_opt_ymm_cache;
-extern _Thread_local u16 tr_aes_mask;
-extern _Thread_local u8 tr_aes_key[16];
-void sse_aes_flush_all(void);
+extern _Thread_local bool tr_avx_cap, tr_avx_active;
+typedef struct {
+    u16 next_use[8]; // distance to next read of ymm8..15 before drop/overwrite/exit (0xFFFF = none)
+    u8 rewrite_mask; // bit r (0..7): ymm(8+r) will be written again before next flush point (safe to defer STR)
+} YmmInsnHint;
 void ext_sha1_reset(void);
 void ext_sha1_rev_flush_all(void);
 bool ext_sha1_commutes(const Insn *in);
@@ -197,6 +203,12 @@ void ext_emit_t2_borrow_save(int idx, u8 vreg);
 void ext_emit_t2_borrow_restore(int idx, u8 vreg);
 void ext_ymm_cache_flush_dirty(void);
 void ext_ymm_cache_flush_and_drop(void);
+void ext_ymm_cache_drop_unpinned(void);
+void ext_ymm_cache_evict_above(int keep_slots);
+void ext_ymm_cache_set_defer(bool allow_defer);
+void ext_ymm_cache_set_hint(const YmmInsnHint *hint);
+void ext_ymm_cache_emit_preload(const u8 *regs, int cnt);
+void ext_ymm_cache_pin_loop(const u8 *regs, int cnt, bool armed);
 void ext_ymm_cache_pin_ro(int xreg);
 void ext_ymm_cache_pin_rw(int xreg);
 void ext_ymm_cache_preload_clean(int xreg);
@@ -208,6 +220,11 @@ void ext_ymm_emit_flush_list(int cnt, const u8 vregs[T2_MAX_YMM_SLOTS], const u8
 void ext_ymm_cache_get_resident_map(u8 out_regs[T2_MAX_YMM_SLOTS], u8 out_vregs[T2_MAX_YMM_SLOTS]);
 void ext_ymm_emit_resident_flush(u8 wr_mask);
 bool ext_insn_keeps_ymm_cache(const Insn *in);
+int  ext_insn_ymm_slot_limit(const Insn *in);
+bool ext_insn_is_cache_safe_nonfaulting(const Insn *in);
+bool ext_insn_is_vex_avx(const Insn *in);
+bool ext_insn_writes_256_public(const Insn *in);
+int  ext_insn_peel_dyn_need(const Insn *in, u8 pin_bits);
 bool ext_insn_v26_free(const Insn *in);
 u16 ext_insn_touched_vecs(const Insn *in);
 void ext_insn_ymm_rw(const Insn *in, u16 *out_read_256, u16 *out_write_any);
@@ -215,23 +232,73 @@ int ext_ymm_hi_dead_until(const Insn *list, int idx, int count, const bool *is_t
 bool ext_insn_s5_free(const Insn *in);
 bool ext_insn_s4_free(const Insn *in);
 u16 ext_insn_written_gprs(const Insn *in);
+u16 ext_insn_used_gprs(const Insn *in);
 bool ext_insn_t2_forbidden(const Insn *in);
+bool ext_avx_is_active(void);
+bool ext_insn_vec_rw(const Insn *in, u16 *out_read, u16 *out_write);
+bool ext_insn_pure_vec_load_store(const Insn *in, bool *out_is_load, u8 *out_vreg, u8 *out_bytes);
+void ext_ymm_zero_hi_reg(int reg);
+bool ext_insn_is_licm_vec_const(const Insn *in, u8 *out_dst_vreg, u8 *out_dst_bytes,
+                                u8 *out_mem_bytes, bool *out_is_broadcast, u8 *out_bcast_ebytes);
+void ext_emit_licm_vec_preload(const Insn *in, int dst_vr_lo, int dst_vr_hi, bool is_broadcast, u8 bcast_ebytes);
+void ext_emit_licm_vec_materialize(int dst_xreg, int dst_bytes, int src_vr_lo, int src_vr_hi);
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
 extern bool tr_page_rep;
 extern _Thread_local int tr_cpl;
 extern _Thread_local bool tr_compat; // the block being built is 32-bit user code
 extern _Thread_local bool tr_t2_mode; // true on Tier-2 background optimizer thread
+extern _Thread_local bool tr_t2_same_page_mem; // true while emitting same-page-guarded T2 fast path
+extern _Thread_local bool tr_single_step; // true while compiling a single-step fallback block
 static inline void E(u32 v) { *tr_cc++ = v; }
 
 // Global to the block being built.
 u64 tr_cc_va(const u32 *p);
+
+// Tier-2 multi-page region & monomorphic IC descriptors shared by translate.c and tier2.c.
+#define T2_MAX_PAGES 3U
+#define T2_MAX_IC_SITES 4U
+#define T2_MAX_STUB_RELOCS 16U
+
+typedef struct {
+    u64 page_va;   // 4KB-aligned guest VA
+    u64 frame_gpa; // 4KB-aligned guest physical frame GPA
+    u16 snap_off;  // byte offset inside page (0..4095)
+    u16 snap_len;  // byte count inside page (1..4096, snap_off + snap_len <= 4096)
+} T2PageSlice;
+
+typedef struct {
+    u64 site_rip;  // guest RIP of OP_CALLI or OP_JMPI inside the Tier-2 region
+    u32 pic_slot;  // OFF_PIC_TABLE slot (>= PIC_FIRST_SLOT), or PIC_SLOT_NONE
+    u8  is_call;   // 1 = OP_CALLI, 0 = OP_JMPI
+    u8  pad[3];
+} T2IcSite;
+
+typedef struct {
+    u8  n_pages;                        // 1..T2_MAX_PAGES
+    u8  ic_cnt;                         // 0..T2_MAX_IC_SITES
+    u8  prio_tier;                      // 0 = normal, 1 = High priority, 2 = Max priority
+    u8  has_backedge;                   // 1 = true loop with backward branch to head_rip; 0 = acyclic superblock
+    u16 view;                           // guest address-space view ID (for code-page lookup)
+    T2PageSlice pages[T2_MAX_PAGES];    // pages[0] is always the head_rip page
+    T2IcSite    ic[T2_MAX_IC_SITES];
+} T2RegionPages;
+
+typedef struct {
+    u32 word_off;
+    u8  stub_id;
+    u8  is_bl;
+    u16 pad;
+} T2StubReloc;
 
 // Tier-2 hot-loop optimizer hooks (implemented in tier2.c / translate.c).
 void t2_init(const TrConfig *cfg, EngineCtx *ctx, u32 *cc_base_p);
 void t2_register_loop(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
                       u32 patch_word, u64 entry_rip, u64 head_rip, u64 frame0,
                       u16 min_off, u16 span_bytes, u32 key, u8 cpl, bool compat, u64 epoch);
+void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 arm_words,
+                         u32 patch_word, u64 entry_rip, u64 head_rip, const T2RegionPages *rp,
+                         u32 key, u8 cpl, bool compat, u64 epoch);
 void t2_on_kill(u32 t1_idx);
 void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new_epoch0, u64 new_epoch1);
 bool t2_enabled(void);
@@ -240,19 +307,37 @@ int t2_max_body_insns(void);
 bool t2_acyclic_enabled(void);
 bool t2_inline_enabled(void);
 bool t2_cold_exit_enabled(void);
+bool t2_x87_res_enabled(void);
+bool t2_multipage_enabled(void);
+bool t2_ic_enabled(void);
+bool t2_aot_direct_enabled(void);
+void t2_note_aot_direct(bool is_multipage);
+void t2_mark_promoted(u32 t1_idx);
 u16 t2_ablation_flags(void);
 void t2_eager_promote_now(u32 t1_idx);
+void t2_trigger_priority_promote(u32 t1_idx);
+void t2_quiesce_for_exit(void);
 void tr_t2_set_snapshot(u64 base_va, const u8 *bytes, u32 len);
+void tr_t2_set_snapshot_slices(int cnt, const u64 *base_vas, const u8 *const *ptrs, const u32 *lens);
 void tr_t2_clear_snapshot(void);
+u64  tr_t2_ic_lookup_target(u32 key, u64 site_rip, u32 hint_pic_slot);
+bool tr_t2_lookup_code_frame(u16 view, u8 cpl, bool compat, u64 va, u64 *out_frame_gpa);
 bool tr_t2_publish(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip,
                    u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0,
                    u16 snap_off, u16 snap_len, const u8 *snap_bytes,
                    const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                    const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt);
+bool tr_t2_publish_mp(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip, u64 pcm_base_rip,
+                      u32 key, u8 cpl, bool compat, u32 patch_word,
+                      const T2PageSlice *snaps, int snap_cnt, const u8 *const *snap_bytes,
+                      const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
+                      const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
+                      const T2StubReloc *stub_relocs, u32 stub_reloc_cnt);
 u8 tr_insn_reads(const Insn *in);
 void tr_update_zext(const Insn *in);
 bool tr_ad_page_safe_op(u8 op);
 bool tr_is_monitor_or_stop_op(u8 op);
+bool tr_try_emit_pair64(const Insn *in, const Insn *nx, int live_next);
 
 // ---- AArch64 encoders, integer ----
 static inline void add_imm(int sf, int sub, int s, int rd, int rn, u32 imm) {
@@ -351,6 +436,8 @@ static inline void udiv(int sf, int rd, int rn, int rm) { E(0x1AC00800u | (u32)s
 static inline void sdiv(int sf, int rd, int rn, int rm) { E(0x1AC00C00u | (u32)sf << 31 | rm << 16 | rn << 5 | rd); }
 static inline void rbit(int sf, int rd, int rn) { E(0x5AC00000u | (u32)sf << 31 | rn << 5 | rd); }
 static inline void clz(int sf, int rd, int rn) { E(0x5AC01000u | (u32)sf << 31 | rn << 5 | rd); }
+static inline void ctz(int sf, int rd, int rn) { E(0x5AC01800u | (u32)sf << 31 | (u32)rn << 5 | (u32)rd); }
+static inline void cnt(int sf, int rd, int rn) { E(0x5AC01C00u | (u32)sf << 31 | (u32)rn << 5 | (u32)rd); }
 static inline void rev16w(int rd, int rn) { E(0x5AC00400u | rn << 5 | rd); }
 static inline void rev32(int sf, int rd, int rn) { E(sf ? 0xDAC00800u | rn << 5 | rd : 0x5AC00800u | rn << 5 | rd); }
 static inline void rev64(int rd, int rn) { E(0xDAC00C00u | rn << 5 | rd); }
@@ -380,7 +467,12 @@ void emit_parity(int rd); // rd = 1 if PF set, from R_PF. Clobbers S4 and S5 unl
 void emit_stop(u64 rip, const char *why);
 
 void emit_int(const Insn *in, int live); // every non-control x86 op
+void emit_mov_seg_el0(const Insn *in); // EL0 CPL=0 fast path for OP_MOV_SEG
 void emit_sse(const Insn *in, int live); // OP_SSE, ldmxcsr, stmxcsr
+void tr_alignment_forget(void); // emit_sse.c: drop block-local 16-byte alignment tracking
+void sse_mmx_cache_reset(void); // emit_sse.c: reset resident MMX cache across targets/x87/SSE/exits
+bool tr_alignment_keeps(const Insn *in);
+bool ext_insn_keeps_gprs(const Insn *in);
 // S0 holds the guest MXCSR. Masked values (the Geekbench case) write FPCR/FPSR
 // here; a reserved bit or an unmasked exception still takes the monitor SVC.
 void emit_ldmxcsr_s0(void);
@@ -389,6 +481,69 @@ void emit_stmxcsr_s0(void);
 // Control-only STMXCSR (skips MRS FPSR when sticky bits [5:0] are provably dead & overwritten in-block).
 void emit_stmxcsr_ctrl_only_s0(void);
 void emit_x87(const Insn *in); // OP_X87
+bool tr_fx_inline_available(void);
+u32 *emit_fx_inline(bool save, bool wide); // emit_x87.c: EL0 fxsave/fxrstor, returns branch over monitor svc
+typedef void (*X87PcMapFn)(void *ctx, u64 rip);
+extern _Thread_local bool tr_x87_resident;
+typedef struct {
+    PcMap *dst;
+    u32 *n;
+    u32 cap;
+    u32 *start;
+    u64 base_rip;
+    bool *overflow;
+} TrX87PcMapCtx;
+void tr_x87_pcm_cb(void *vctx, u64 insn_rip);
+void x87_set_resident_mode(bool resident);
+void ext_set_avx_mode(bool avx_cap, bool avx_active);
+typedef struct {
+    int end;
+    u8 guard_cnt;
+    u8 guard_is_tbz[3];
+    u32 *guard_sites[3];
+} X87FoldColdBail;
+int emit_x87_try_fold(const Insn *list, int idx, int count, const bool *is_target,
+                      const u8 *live_after, u16 *zext8, u16 *zext16,
+                      X87PcMapFn pcm_cb, void *pcm_ctx);
+int emit_x87_try_fold_ex(const Insn *list, int idx, int count, const bool *is_target,
+                         const u8 *live_after, u16 *zext8, u16 *zext16,
+                         X87PcMapFn pcm_cb, void *pcm_ctx,
+                         int max_lookahead, X87FoldColdBail *cold_bail);
+bool tr_x87_fold_enabled(void);
+bool tr_x87_insn_info(const Insn *in, int *delta_depth, int *req_depth,
+                      bool *stores_mem, int *mem_bytes, bool *writes_eax);
+bool tr_t2_op_hard_forbidden(const Insn *in);
+bool tr_t2_x87_region_balanced(const Insn *insns, const int *tgt, const int *fall,
+                               const u8 *cold_mask, int n);
+// Tier-2 x87 cross-backedge loop residency (64-bit, WOW64 32-bit, and Legacy32).
+typedef struct {
+    bool active;
+    bool legacy_res;          // d->x87_resident (MON_FP_RES_X87)
+    u8 used_mask;             // relative slots 0..7 touched in loop body
+    u8 live_in_mask;          // relative slots 0..7 required occupied at loop entry
+    u8 req_empty_mask;        // relative slots 0..7 required empty at loop entry
+    u8 wr_mask;               // relative slots 0..7 written/pushed/exchanged in loop body
+    u8 dreg[8];               // canonical ARM64 d-reg for rel slot r (0..31, or 0xFF)
+    u8 vmap[8];               // current ARM64 d-reg for rel slot r (bijection; canonical when vmap[r]==dreg[r])
+    u8 cur_rel_top;           // current compile-time rel_top (0..7)
+    u8 cur_occ;               // current compile-time occ_mask over used_mask
+    u8 borrow_cnt;            // 0..2 borrowed unused guest XMM regs used for 8-slot loops
+    u8 borrow_vreg[T2_MAX_BORROW_XMM];
+    u8 borrow_slot[T2_MAX_BORROW_XMM];
+} T2X87Plan;
+bool t2_x87_analyze_loop(const Insn *body, const u8 *b_kind, const int *b_tgt, const int *b_fall,
+                         int bcnt, bool legacy_res, bool has_popcnt,
+                         T2X87Plan *out, u8 *out_rel_top, u8 *out_occ);
+u32 *t2_x87_emit_preheader_guards(const T2X87Plan *plan);
+void t2_x87_emit_preheader_finalize(const T2X87Plan *plan);
+bool t2_x87_vmap_dirty(const T2X87Plan *plan);
+void t2_x87_sync_vmap(T2X87Plan *plan);
+bool t2_x87_emit_insn(const Insn *in, T2X87Plan *plan, bool preserve_nzcv,
+                      u32 **out_slow_site, bool *out_slow_is_tbz);
+bool t2_x87_try_emit_fcomi_jcc(const Insn *in, const Insn *nx, int live_after_jcc,
+                               T2X87Plan *plan, int *out_arm_cc);
+void t2_x87_emit_exit_flush(const T2X87Plan *plan, u8 exit_rel_top, u8 exit_occ);
+void t2_x87_emit_fpsr_restore(void);
 // 1: translated into *in. 0: not this translator's instruction. -1: the fetched
 // bytes run off a page, so the caller must raise a fetch fault and try again.
 int x86_decode_ext(u64 rip, Insn *in, const u8 *b, int avail);
@@ -398,6 +553,11 @@ bool ext_try_emit_sxt_madd_dot(const Insn *list, int idx, int count, const bool 
                                int *out_consumed, int *out_dead_until);
 void ext_emit_madd_dot_lane128(int dst, int u, int s, int ones, bool accum, bool ones_known);
 bool sse_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_target, int *out_consumed);
+bool ext_is_pmovmskb_insn(const Insn *in, int *out_rd, int *out_src, bool *out_is256);
+bool ext_prev_is_byte_mask_for(const Insn *prev, int src_vec, bool is256);
+void ext_emit_pmovmskb_shrn_zero_test(int src_vec, bool is256, bool known_mask, int *out_hi_vreg);
+void ext_emit_pmovmskb_exact(int rd, int src_vec, bool is256, int hi_vreg);
+bool ext_try_emit_pmovmskb_tzcnt(const Insn *prev, const Insn *in0, const Insn *in1, bool in0_is_target, int live1);
 
 // Inline EL0 PCMPISTRI/VPCMPISTRI lowering (shared by emit_sse.c and emit_ext.c).
 void emit_pcmpistri_el0(int d, int s, u8 imm, int live);
@@ -411,7 +571,7 @@ extern _Thread_local bool tr_par_active;
 extern _Thread_local u32 *tr_par_block_start;
 void tr_par_record_stub(u32 word_off, AotStubId id, bool is_bl);
 void tr_par_record_cc_branch(u32 word_off, AotCcBranchKind kind, u32 lit_off);
-void tr_par_record_pic(u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways);
+void tr_par_record_pic(u32 add_off, u32 meta_slot_off, u32 cold_add_off, u8 ways, u64 site_rip);
 
 // Persistent AOT cache relocation capture (inert when tr_aot_active == false).
 extern bool tr_aot_active;
@@ -422,6 +582,10 @@ void tr_aot_record_t2(u64 frame0, u64 head_rip, u8 cpl, bool compat,
                       const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                       const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
                       const AotCapture *cap);
+void tr_aot_record_t2_mp(const T2RegionPages *rp, u64 head_rip, u64 pcm_base_rip, u8 cpl, bool compat,
+                         const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
+                         const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
+                         const AotCapture *cap);
 
 static inline void tr_emit_movimm_gva(int rd, u64 gva, bool force32) {
     if (__builtin_expect(tr_aot_active && tr_aot_cap.active, 0)) {
@@ -458,10 +622,10 @@ static inline void tr_aot_note_cc_branch(u32 *site, AotCcBranchKind kind, u32 *l
     }
 }
 
-static inline void tr_aot_note_pic(u32 *add_site, u32 *meta_slot_site, u32 *cold_add_site, u8 ways) {
+static inline void tr_aot_note_pic(u32 *add_site, u32 *meta_slot_site, u32 *cold_add_site, u8 ways, u64 site_rip) {
     u32 cold_off = cold_add_site ? (u32)(cold_add_site - (tr_par_active ? tr_par_block_start : tr_aot_block_start)) : 0U;
     if (__builtin_expect(tr_par_active, 0))
-        tr_par_record_pic((u32)(add_site - tr_par_block_start), (u32)(meta_slot_site - tr_par_block_start), cold_off, ways);
+        tr_par_record_pic((u32)(add_site - tr_par_block_start), (u32)(meta_slot_site - tr_par_block_start), cold_off, ways, site_rip);
     if (__builtin_expect(tr_aot_active && tr_aot_cap.active, 0)) {
         u32 meta_off = (u32)(meta_slot_site - tr_aot_block_start);
         u32 aot_cold_off = cold_add_site ? (u32)(cold_add_site - tr_aot_block_start) : 0U;
