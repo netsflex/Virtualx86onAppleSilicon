@@ -109,6 +109,16 @@ _start:
     /* === Check 0 (0x001): 6-byte LGDT/SGDT/LIDT/SIDT + 8-byte LTR/STR/LLDT/SLDT === */
     movw $0x47, STATE_GDTR_TMP
     movl $GDT_BASE, STATE_GDTR_TMP + 2
+    /* As in early i386 Linux, shrink the GDT so the current SS selector
+     * no longer indexes a descriptor. A same-ring far jump reloads only CS.
+     * The cached 0x10 stack must stay usable until a new SS is loaded. */
+    movw $0x0f, STATE_GDTR_TMP
+    lgdt STATE_GDTR_TMP
+    ljmp $0x08, $after_cached_ss_jump
+after_cached_ss_jump:
+    pushl %eax
+    popl %eax
+    movw $0x47, STATE_GDTR_TMP
     lgdt STATE_GDTR_TMP
     movl $0, STATE_GDTR_TMP
     movl $0, STATE_GDTR_TMP + 4
@@ -351,6 +361,23 @@ enter_ring3:
     jne fail_c12
     mov %ebx, %cr4             /* restore CR4 */
 
+    /* VZEROUPPER is three bytes. The #UD handler must skip it only
+     * when the guest has not enabled AVX. */
+    call avx_probe
+    test $(1 << 18), %ebx
+    jz 1f
+    cmpl $2, STATE_UD_HITS
+    jne fail_c12
+    /* Reuse the same guest PC with OSXSAVE off and on. A shared code
+     * frame must not carry a cached AVX capability across the transition. */
+    mov %ebx, %eax
+    and $~(1 << 18), %eax
+    mov %eax, %cr4
+    call avx_probe
+    mov %ebx, %cr4
+    call avx_probe
+1:  cmpl $3, STATE_UD_HITS
+    jne fail_c12
     /* DR7.GD = 1: next MOV DR raises #DB, clears DR7.GD, sets DR6.BD, retry succeeds */
     movl $0, STATE_DB_HITS
     mov $0x00002400, %eax      /* DR7.GD=1 | FIXED_1 */
@@ -719,9 +746,13 @@ db_handler:
     incl STATE_DB_HITS
     iretl
 
+avx_probe:
+    vzeroupper
+    ret
+
 ud_handler:
     incl STATE_UD_HITS
-    addl $3, (%esp)            /* skip 3-byte MOV DR4/DR5 instruction */
+    addl $3, (%esp)            /* skip 3-byte MOV DR4/DR5 or VZEROUPPER */
     iretl
 
 gp_handler:

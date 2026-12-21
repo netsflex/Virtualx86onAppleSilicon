@@ -4,6 +4,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+extern NSNotificationName const VIMPerformanceMonitorDataSourceDidChangeNotification;
+
 @protocol VIMPerformanceMonitorDataSource <NSObject>
 - (NSDictionary<NSString *, id> *)performanceMonitorSnapshot;
 - (void)performanceMonitorQueryBlockStats:(void (^)(NSArray<NSDictionary *> *_Nullable stats))completion;
@@ -18,10 +20,25 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property(nonatomic, weak, nullable) id<VIMPerformanceMonitorDataSource> dataSource;
 @property(nonatomic, readonly) VIMMachine *machine;
-@property(nonatomic, readonly) uint32_t cachedTier3BlockCount;
 
 - (instancetype)initWithMachine:(VIMMachine *)machine
-                     dataSource:(id<VIMPerformanceMonitorDataSource>)dataSource;
+                     dataSource:(nullable id<VIMPerformanceMonitorDataSource>)dataSource;
+
+/// Rebinds this monitor to an updated VIMMachine model and live session dataSource.
+- (void)attachToMachine:(VIMMachine *)machine
+             dataSource:(nullable id<VIMPerformanceMonitorDataSource>)dataSource;
+
+/// Registers or updates the active live dataSource for a machine so any already-open
+/// Performance Monitor window (including one opened while 0 VMs were running) attaches automatically.
++ (void)registerActiveDataSource:(nullable id<VIMPerformanceMonitorDataSource>)dataSource
+                      forMachine:(VIMMachine *)machine;
+
+/// Unregisters a stopping/deallocating dataSource if it is still the active source for machine.
++ (void)unregisterActiveDataSource:(id<VIMPerformanceMonitorDataSource>)dataSource
+                        forMachine:(VIMMachine *)machine;
+
+/// Returns the currently registered live dataSource for machine, if any.
++ (nullable id<VIMPerformanceMonitorDataSource>)activeDataSourceForMachine:(nullable VIMMachine *)machine;
 
 - (void)showMonitorRelativeToWindow:(nullable NSWindow *)parentWindow;
 - (void)selectBottomTab:(NSInteger)tabIndex; // 0 = Live Processes, 1 = Priority List

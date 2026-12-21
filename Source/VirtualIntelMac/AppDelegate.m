@@ -12,7 +12,6 @@
 #import "VIMMachineSettings.h"
 #import "VIMDiagnostics.h"
 #import "VIMDebugServer.h"
-#import "VIMAOTOptimizerController.h"
 #import "VIMDiskMaintenance.h"
 #import "VIMUSBClient.h"
 #import "VIMNetworkClient.h"
@@ -120,7 +119,6 @@
         dispatch_async(dispatch_get_main_queue(),^{VIMPresentError(layoutError,self.window);});
     [VIMNewMachineWindow prewarmLibraryCapacity];
     [VIMDebugServer.sharedServer start];
-    [[VIMAOTOptimizerController sharedController] startMonitoring];
     if (!self.window) self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 920, 560)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
@@ -333,7 +331,12 @@
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)URLs {
     for(NSURL *URL in URLs) {
         NSError *error=nil;
-        if(!URL.isFileURL||![URL.pathExtension.lowercaseString isEqual:@"vintelmac"]) {
+        NSString *ext=URL.isFileURL?URL.pathExtension.lowercaseString:@"";
+        if([@[@"iso",@"wim",@"esd"] containsObject:ext]) {
+            [VIMNewMachineWindow showWithInstaller:URL guest:nil];
+            continue;
+        }
+        if(!URL.isFileURL||![ext isEqual:@"vintelmac"]) {
             error=[NSError errorWithDomain:@"VirtualIntelMac.Documents" code:1 userInfo:@{NSLocalizedDescriptionKey:VIMLocalized(@"app.choose-a-virtual-intel-mac-package-vintelmac", @"Choose a ChimeraVM package (.vintelmac).")}];
         } else {
             [self.libraryController registerPackageURL:URL];
@@ -478,7 +481,6 @@
 
 
 - (void)applicationWillTerminate:(NSNotification *)aNotification {
-    [[VIMAOTOptimizerController sharedController] stopMonitoring];
     [VIMDebugServer.sharedServer stop];
     [self.quitTimer invalidate];[NSNotificationCenter.defaultCenter removeObserver:self];
 }

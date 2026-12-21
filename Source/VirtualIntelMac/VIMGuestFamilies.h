@@ -16,6 +16,23 @@ NS_INLINE BOOL VIMIsUEFIWindowsGuest(NSString *guest) {
     return [@[@"win8",@"win10",@"win11",@"win2022"] containsObject:guest?:@""];
 }
 
+/// A saved firmware choice overrides the guest-family default, even for Win10 BIOS.
+NS_INLINE NSArray<NSString *> *VIMWindowsFirmwareModes(void) {
+    return @[@"bios", @"uefi32", @"uefi64"];
+}
+NS_INLINE NSString *VIMWindowsFirmwareMode(NSDictionary *settings, NSString *guest) {
+    NSString *mode=settings[@"WindowsFirmware"];
+    if([VIMWindowsFirmwareModes() containsObject:mode])return mode;
+    NSString *source=settings[@"FirmwareSource"];
+    if([source isEqual:@"seabios"])return @"bios";
+    if([source isEqual:@"ovmf"]||[source isEqual:@"uefi"])return @"uefi64";
+    return VIMIsUEFIWindowsGuest(guest)?@"uefi64":@"bios";
+}
+NS_INLINE NSArray<NSString *> *VIMWindowsFirmwareLabels(void) {
+    return @[@"BIOS",NSLocalizedStringWithDefaultValue(@"windows.firmware.ia32",nil,NSBundle.mainBundle,@"32-bit UEFI",nil),
+        NSLocalizedStringWithDefaultValue(@"windows.firmware.x64",nil,NSBundle.mainBundle,@"64-bit UEFI",nil)];
+}
+
 /// Whether the guest family supports ACPI host battery & AC adapter passthrough
 /// (PNP0C0A + ACPI0003). Windows XP through Windows 11 ship inbox CmBatt.sys /
 /// Acpi.sys drivers that natively mirror host MacBook power telemetry.
@@ -73,7 +90,7 @@ NS_INLINE NSArray<NSString *> *VIMCreationGuestChoices(BOOL experimental) {
         }
         return guests;
     }
-    return @[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11"];
+    return @[@"winxp",@"vista",@"win7",@"win8",@"win10",@"win11",@"win2022"];
 }
 
 // Budget populated System/Data bytes, their sparse QCOW2 export and working
@@ -124,7 +141,7 @@ NS_INLINE NSString *VIMEmulatedCPUModel(NSString *guest,BOOL appleSilicon) {
     }
     if([guest isEqual:@"winxp"]) {
         if(!appleSilicon)return @"host";
-        return @"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,-x2apic,-pcid,-tsc-deadline,model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K,hv_relaxed,hv_runtime,hv_time,hv_frequencies,hv_vapic,hv_spinlocks=0x7f,hv_tlbflush";
+        return @"Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+vpclmulqdq,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,-x2apic,-pcid,-tsc-deadline,+invtsc,model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K,hv_relaxed,hv_runtime,hv_time,hv_frequencies,hv_vapic,hv_spinlocks=0x7f,hv_tlbflush";
     }
     if(VIMIsWindowsGuest(guest))return appleSilicon?@"max,-avx,-xsave":@"host";
     BOOL cryptex=[@[@"ventura",@"sonoma",@"sequoia",@"tahoe"] containsObject:guest?:@""];

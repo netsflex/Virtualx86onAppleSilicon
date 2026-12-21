@@ -45,6 +45,8 @@
         if(windows){[windows addItem:NSMenuItem.separatorItem];[windows addItemWithTitle:VIMLocalized(@"menu.library", @"Library") action:@selector(showLibrary:) keyEquivalent:@""].target=NSApp.delegate;}
         for(NSString *name in @[NSWindowDidBecomeKeyNotification,NSWindowDidResignKeyNotification,NSWindowWillCloseNotification,@"VIMLibraryChanged"])
             [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(contextChanged:) name:name object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMSharingStateInvalidated object:nil];
         [self refresh];
     }return self;
 }
@@ -57,6 +59,21 @@
     return window?:NSApp.mainWindow;
 }
 - (VIMSession *)session {id controller=self.activeWindow.windowController;return [controller isKindOfClass:VIMSession.class]?controller:nil;}
+- (void)machineSettingsChanged:(NSNotification *)note {
+    // Keep the current submenu intact, including during menu tracking.
+    NSDictionary *changes=note.userInfo[@"Changes"];
+    if(!changes[@"AutoFitEnabled"]&&!changes[@"RetinaEnabled"]&&!changes[@"AutoDisplayScalingEnabled"])return;
+    NSMenu *resolution=VIMMenuItem(self.viewMenu,@"vim.resolution").submenu;
+    for(NSMenuItem *item in resolution.itemArray) {
+        VIMSession *session=item.target;
+        if(![session isKindOfClass:VIMSession.class]||![session.machineIdentifier isEqual:note.userInfo[@"Identifier"]])continue;
+        if(item.action==@selector(toggleWindowsAutoFit:)&&changes[@"AutoFitEnabled"])
+            item.state=[changes[@"AutoFitEnabled"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
+        if((item.action==@selector(toggleWindowsRetinaMode:)&&changes[@"RetinaEnabled"])||
+           (item.action==@selector(toggleWindowsAutoDisplayScaling:)&&(changes[@"RetinaEnabled"]||changes[@"AutoDisplayScalingEnabled"])))
+            item.enabled=[session validateMenuItem:item];
+    }
+}
 - (void)contextChanged:(NSNotification *)note {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(refresh) object:nil];
     // Menu tracking runs a nested run loop. A main-queue block can run inside
@@ -95,10 +112,10 @@
             NSMenuItem *res=[self.viewMenu addItemWithTitle:VIMLocalized(@"ui.resolution", @"Resolution") action:nil keyEquivalent:@""];res.identifier=@"vim.resolution";res.submenu=[NSMenu new];
             NSMenuItem *autofit=[self add:VIMLocalized(@"menu.auto-fit-window", @"Auto-Fit Window Resolution") action:@selector(toggleWindowsAutoFit:) key:@"" to:res.submenu target:session];
             autofit.state=session.dynamicResolutionEnabled?NSControlStateValueOn:NSControlStateValueOff;
-            NSMenuItem *retinaItem=[self add:VIMLocalized(@"settings.use-full-resolution-for-retina", @"Use Full Resolution for Retina Display") action:@selector(toggleWindowsRetinaMode:) key:@"" to:res.submenu target:session];
+            NSMenuItem *retinaItem=[self add:VIMLocalized(@"menu.use-full-resolution-for-retina", @"Use Full Resolution for Retina Display") action:@selector(toggleWindowsRetinaMode:) key:@"" to:res.submenu target:session];
             retinaItem.state=session.windowsRetinaEnabled?NSControlStateValueOn:NSControlStateValueOff;
             if(session.windowsSupportsDisplayScaling) {
-                NSMenuItem *dpiItem=[self add:VIMLocalized(@"settings.auto-adjust-windows-ui-size", @"Automatically Adjust Windows UI Size") action:@selector(toggleWindowsAutoDisplayScaling:) key:@"" to:res.submenu target:session];
+                NSMenuItem *dpiItem=[self add:VIMLocalized(@"menu.auto-adjust-windows-ui-size", @"Automatically Adjust Windows UI Size") action:@selector(toggleWindowsAutoDisplayScaling:) key:@"" to:res.submenu target:session];
                 dpiItem.state=session.windowsAutoDisplayScalingEnabled?NSControlStateValueOn:NSControlStateValueOff;
                 dpiItem.enabled=session.windowsRetinaEnabled;
             }
@@ -129,6 +146,9 @@
             NSMenuItem *item=[self add:VIMLocalizedLabel(names[i]) action:@selector(arrange:) key:keys[i] to:arrange.submenu target:self];
             item.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;item.representedObject=names[i];item.state=[self.library.arrangement isEqual:names[i]]?NSControlStateValueOn:NSControlStateValueOff;
         }
+        [self.viewMenu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *perfItem=[self add:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showSelectedPerformanceMonitor:) key:@"p" to:self.viewMenu target:self.library];
+        perfItem.keyEquivalentModifierMask=NSEventModifierFlagOption|NSEventModifierFlagCommand;
     }
     [self.viewMenu addItem:NSMenuItem.separatorItem];
     NSMenuItem *compact=[self add:VIMLocalized(@"vimmenucontroller.compact-toolbar", @"Compact Toolbar") action:@selector(toggleCompactToolbar:) key:@"" to:self.viewMenu target:self];
@@ -156,11 +176,16 @@
 - (void)buildGuestMenus:(VIMSession *)session {
     NSMenu *actions=self.actionsItem.submenu,*devices=self.devicesItem.submenu;[actions removeAllItems];[devices removeAllItems];
     actions.autoenablesItems=devices.autoenablesItems=session!=nil;
-    NSArray *titles=@[VIMLocalized(@"library.start", @"Start"),VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.stop", @"Stop…"),VIMLocalized(@"menu.reset", @"Reset…")],*selectors=@[@"startAgain:",@"shutdown:",@"forceStop:",@"resetMachine:"];
-    NSArray *symbols=@[@"power",@"power.circle",@"stop.fill",@"arrow.counterclockwise"];
+    NSString *pauseTitle=session.isPaused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause");
+    NSString *pauseSymbol=session.isPaused?@"play.fill":@"pause.fill";
+    NSArray *titles=@[VIMLocalized(@"library.start", @"Start"),pauseTitle,VIMLocalized(@"menu.shut-down", @"Shut Down"),VIMLocalized(@"menu.stop", @"Stop…"),VIMLocalized(@"menu.reset", @"Reset…")],*selectors=@[@"startAgain:",@"togglePause:",@"shutdown:",@"forceStop:",@"resetMachine:"];
+    NSArray *symbols=@[@"power",pauseSymbol,@"power.circle",@"stop.fill",@"arrow.counterclockwise"];
     for(NSUInteger i=0;i<titles.count;i++) {
-        if(i==1||i==2)[actions addItem:NSMenuItem.separatorItem];
-        NSMenuItem *item=[self add:titles[i] action:NSSelectorFromString(selectors[i]) key:@"" to:actions target:session];item.image=VIMSystemSymbolImage(symbols[i],titles[i]);item.enabled=session!=nil;
+        if(i==1||i==3)[actions addItem:NSMenuItem.separatorItem];
+        NSString *key=(i==1)?@"p":@"";
+        NSMenuItem *item=[self add:titles[i] action:NSSelectorFromString(selectors[i]) key:key to:actions target:session];
+        if(i==1)item.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;
+        item.image=VIMSystemSymbolImage(symbols[i],titles[i]);item.enabled=session!=nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
         if(@available(macOS 27.0,*))item.preferredImageVisibility=NSMenuItemImageVisibilityVisible;
 #endif

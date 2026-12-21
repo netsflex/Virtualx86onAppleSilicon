@@ -74,7 +74,7 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_RSTACKS (OFF_HASH + MAX_VIEWS * HASH_BYTES) // EL0 rw, per vCPU and view: 16 KB guard (unmapped), then a 16 KB shadow return stack (1280..1408 MB)
 #define OFF_BLOCKS (792ULL << 20) // EL1 ro: block table (32 MB for shared part 0), then pc maps at 824 MB
 #define BLOCKS_MAX (1ULL << 20) // 1,048,576 shared blocks = 32 MB (matches 248 MB p0)
-#define BLOCKS_MAX_PRIV (1ULL << 19) // 524,288 private blocks = 16 MB
+#define BLOCKS_MAX_PRIV (1ULL << 20) // 1,048,576 private blocks = 32 MB
 #define OFF_PCMAP (824ULL << 20)
 #define PCMAP_BYTES (128ULL << 20) // 33,554,432 PcMap entries per partition
 #define OFF_PT (256ULL << 20) // EL1 rw: static hole tables, then the shadow pool
@@ -86,8 +86,8 @@ static inline uint64_t engine_shared_compat_domain(uint64_t rip, uint64_t table)
 #define OFF_STUBS2 (1408ULL << 20)
 #define OFF_CC2 (1410ULL << 20)
 #define OFF_STUBS2_HI (OFF_CC2 + CC_SIZE) // 1658 MB: stub copy for upper half of OFF_CC2
-#define OFF_BLOCKS2 (1660ULL << 20) // 16 MB (1660..1676 MB)
-#define OFF_PCMAP2 (1676ULL << 20) // 128 MB (1676..1804 MB < 2048 MB PRIV_SIZE)
+#define OFF_BLOCKS2 (1660ULL << 20) // 32 MB (1660..1692 MB)
+#define OFF_PCMAP2 (1692ULL << 20) // 128 MB (1692..1820 MB < 2048 MB PRIV_SIZE)
 #define CC_PART2_WORD ((OFF_CC2 - OFF_CC) / 4)
 
 // Part 0 4-slot chronological ring-generation layout + mid-cache 4 MiB Tier-2 islands:
@@ -225,6 +225,10 @@ static inline uint64_t engine_off_rstacks(uint32_t cpu) { return OFF_RSTACKS + (
 #define PI_HOT_SMC 32 // frame hit repeated cross-page SMC: stays writable (no PI_CODE), blocks verify guest bytes at entry
 
 // svc immediates from translated code and stubs. Translator requests come first, then x86 events and helpers.
+// SVC_X87 literal bit. For faultable stores, the emitter records the
+// saved instruction and operand addresses after writing guest memory.
+#define X87_DEFER_MEM_ENV (1u << 19)
+
 enum {
     SVC_DIRECT = 1, // literal target follows: fall through or jump stub. ELR points at the literal.
     SVC_JCC, // as above, a third word holds the distance back to the b.cond
@@ -298,6 +302,9 @@ enum {
     SVC_MOV_DR_READ = 73, // x16 dr number (0..7), result in x16
     SVC_MOV_DR_WRITE = 74, // x16 dr number (0..7), x17 value
     SVC_AVX_MODE = 75, // x16: 0=set avx_active=0 (VZEROALL), 1=set avx_active=1 (256-bit VEX write), 2=XSETBV sync
+    SVC_NM = 76, // #NM (vector 7) at rip_here(c->elr - 4)
+    SVC_SIMD_TRAP = 77, // MMX/SSE/AES/SHA/LDMXCSR/STMXCSR under FP_TRAP: CR0.EM=1 -> #UD, else #NM
+    SVC_AVX_TRAP = 78, // VEX vector ops under FP_TRAP: CR0.TS=1 -> #NM, else #UD
 };
 
 // Opt-in metadata for SVC_H_SHIFT only. The semantic kind is bits 0..2 and
@@ -574,7 +581,7 @@ typedef struct {
     uint32_t hybrid_apic_ldr;        // Mirrored QEMU apic->log_dest (8-bit logical dest)
     uint32_t hybrid_apic_dfr;        // Mirrored QEMU apic->dest_mode (0xf=flat, 0x0=cluster)
     uint32_t hybrid_fast_irr_prio;   // Highest priority (vec & 0xf0) across fast-IPI apic_host_irr|apic_irr
-    uint32_t hybrid_fast_ipi_pad;
+    uint32_t hybrid_xp_smp;          // XP family (x86 and x64), replaces padding without moving fields
     uint64_t stat_fast_ipi_el1;      // Fast IPIs delivered purely in EL1 with 0 VM exits
     uint64_t stat_fast_ipi_kick;     // Fast IPIs delivered via lockless batched HC_IPI_KICK
     // Architectural debug registers DR0..DR7. Append-only to preserve all earlier assembly/emitter offsets.

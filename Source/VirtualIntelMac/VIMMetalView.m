@@ -130,7 +130,7 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property(nonatomic) NSUInteger pendingSurfaceWidth,pendingSurfaceHeight,pendingSurfaceEpoch;
 @property CFTimeInterval pendingSurfaceOfferedAt;
 @property(nonatomic,copy) void (^pendingSurfaceCompletion)(BOOL);
-@property NSUInteger displayEpoch;
+@property(atomic, readwrite) NSUInteger displayEpoch;
 @property NSUInteger displayPowerUpdates;
 @property NSUInteger presentationLayoutUpdates;
 @property NSUInteger completedFrames;
@@ -172,6 +172,15 @@ static uint64_t VIMMonotonicTimeNs(void) {
 @property NSUInteger cursorGlyphUpdates;
 @property NSUInteger cursorVisibilityUpdates;
 @property NSUInteger cursorReassertCount;
+@property(nonatomic, readwrite) NSUInteger cursorSetCount;
+@property BOOL hasCachedCursorState;
+@property BOOL cachedCursorInsideGuest;
+@property BOOL cachedCursorActive;
+@property BOOL cachedCursorRelative;
+@property BOOL cachedCursorHidden;
+@property(weak) NSCursor *cachedAppliedCursor;
+@property NSInteger cachedCursorPixelX;
+@property NSInteger cachedCursorPixelY;
 @property NSData *cursorPixels;
 @property NSSize cursorSize;
 @property NSPoint cursorHotspot;
@@ -332,7 +341,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
                !atomic_load_explicit(&_usingFallbackCVDisplayLinkAtomic, memory_order_acquire)) {
         return;
     }
-    BOOL armed = atomic_load_explicit(&_vsyncArmedAtomic, memory_order_relaxed);
+    BOOL armed = atomic_load_explicit(&_vsyncArmedAtomic, memory_order_acquire);
     uint32_t hostHz = atomic_load_explicit(&_vsyncHostHzAtomic, memory_order_relaxed);
     if (armed) {
         uint64_t nowNs = VIMMonotonicTimeNs();
@@ -633,9 +642,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             VIMMetalView *view=weakSelf;if(view.inputCaptured&&view.window.isKeyWindow&&view.window.firstResponder==view){[view routeCapturedKey:event];return nil;}
             return [view recaptureOnReleaseTap:event]?nil:event;
         }];
-        self.appBecomeActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];[weakSelf refreshNativeCursor];}];
+        self.appBecomeActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf captureInput];[weakSelf updateWindowVisibility];[weakSelf refreshNativeCursor];}];
         self.appResignActiveObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];[weakSelf updateWindowVisibility];}];
-        self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf setHostCursorHidden:NO];}];
+        self.menuBeginTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){weakSelf.hasCachedCursorState=NO;[weakSelf setHostCursorHidden:NO];}];
         self.menuEndTrackingObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf refreshNativeCursor];}];
         self.screenParamsObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *note){[weakSelf handleScreenChanged];}];
     }
@@ -660,7 +669,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         __weak VIMMetalView *weakSelf=self;
         self.focusObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];[weakSelf updateWindowVisibility];}];
         self.windowCloseObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf releaseInputCapture];}];
-        self.becomeKeyObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];[weakSelf refreshNativeCursor];}];
+        self.becomeKeyObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf captureInput];[weakSelf updateWindowVisibility];[weakSelf refreshNativeCursor];}];
         self.occlusionObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
         self.miniaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMiniaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
         self.deminiaturizeObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidDeminiaturizeNotification object:self.window queue:nil usingBlock:^(NSNotification *note){[weakSelf updateWindowVisibility];}];
@@ -670,6 +679,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self refreshNativeCursor];
 }
 - (void)handleScreenChanged {
+    if(self.autoRefreshRate) {
+        _targetRefreshRateHz=[self currentHostRefreshHz];
+    }
     [self updatePromotionDisplayLink];
     [self updateWindowVisibility];
 }
@@ -687,10 +699,15 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     NSScreen *screen=self.window.screen?:NSScreen.mainScreen;
     NSInteger raw=60;
     if(@available(macOS 12.0,*)) {
-        raw=screen?screen.maximumFramesPerSecond:60;
+        if(screen) {
+            raw=screen.maximumFramesPerSecond;
+            if((raw<24||raw>240)&&screen.minimumRefreshInterval>0.001&&screen.minimumRefreshInterval<0.1) {
+                raw=(NSInteger)llround(1.0/screen.minimumRefreshInterval);
+            }
+        }
     }
     if(raw<24||raw>240)raw=60;
-    if(_targetRefreshRateHz>=24&&_targetRefreshRateHz<=240)raw=MIN(raw,(NSInteger)_targetRefreshRateHz);
+    if(!self.autoRefreshRate&&_targetRefreshRateHz>=24&&_targetRefreshRateHz<=240)raw=MIN(raw,(NSInteger)_targetRefreshRateHz);
     if(raw<24)raw=24;
     return (uint32_t)raw;
 }
@@ -702,10 +719,14 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     atomic_store_explicit(&_vsyncHostHzAtomic, hostHz, memory_order_relaxed);
     if(!self.window || !self.window.visible || self.window.miniaturized)[self cancelPendingSurface];
     [self updateDisplayLinkPauseState];
+    // The view can join an already-key window before the session installs
+    // its handler. The first report must still reach the display socket.
+    if(!self.windowVisibilityChanged)return;
     if(self.hasReportedWindowVisibility &&
        self.lastReportedVisible==visible &&
        self.lastReportedFocused==focused &&
        self.lastReportedHostHz==hostHz)return;
+    if(self.lastReportedVisible!=visible || self.lastReportedFocused!=focused)self.lastInputPulseAt=0;
     self.hasReportedWindowVisibility=YES;
     self.lastReportedVisible=visible;
     self.lastReportedFocused=focused;
@@ -713,22 +734,33 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(self.windowVisibilityChanged)self.windowVisibilityChanged(visible,focused,hostHz,NO);
 }
 - (void)noteGuestInputPulseForced:(BOOL)forced {
-    if(![self isWindowVisiblyPresented])return;
+    if(!self.windowVisibilityChanged || ![self isWindowVisiblyPresented])return;
     CFTimeInterval now=CACurrentMediaTime();
-    CFTimeInterval minInterval=forced?0.016:0.08;
-    if(self.lastInputPulseAt>0 && (now-self.lastInputPulseAt)<minInterval)return;
-    self.lastInputPulseAt=now;
-    BOOL visible=[self isWindowVisiblyPresented];
     BOOL focused=[self isWindowFocused];
+    // A mouse event may precede the key-window notification. Only coalesce
+    // motion hints within one focus session, never a press or wake-up.
+    BOOL transition=!self.lastReportedVisible || self.lastReportedFocused!=focused;
+    if(!forced && !transition && self.lastInputPulseAt>0 && now-self.lastInputPulseAt<0.016)return;
+    if(transition)[self updateDisplayLinkPauseState];
+    self.lastInputPulseAt=now;
     uint32_t hostHz=[self currentHostRefreshHz];
     self.hasReportedWindowVisibility=YES;
-    self.lastReportedVisible=visible;
+    self.lastReportedVisible=YES;
     self.lastReportedFocused=focused;
     self.lastReportedHostHz=hostHz;
-    if(self.windowVisibilityChanged)self.windowVisibilityChanged(visible,focused,hostHz,YES);
+    if(self.windowVisibilityChanged)self.windowVisibilityChanged(YES,focused,hostHz,YES);
 }
 - (void)noteGuestInputPulse {
     [self noteGuestInputPulseForced:NO];
+}
+- (void)setAutoRefreshRate:(BOOL)autoRefreshRate {
+    if(_autoRefreshRate==autoRefreshRate)return;
+    _autoRefreshRate=autoRefreshRate;
+    if(autoRefreshRate) {
+        _targetRefreshRateHz=[self currentHostRefreshHz];
+    }
+    [self updatePromotionDisplayLink];
+    [self updateWindowVisibility];
 }
 - (void)setTargetRefreshRateHz:(NSUInteger)targetRefreshRateHz {
     if(_targetRefreshRateHz==targetRefreshRateHz)return;
@@ -738,21 +770,16 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 }
 - (void)setVsyncArmed:(BOOL)armed targetHz:(uint32_t)targetHz {
     NSAssert(NSThread.isMainThread,@"VSync arming is main-thread owned");
+    if(_vsyncArmed!=armed)self.lastInputPulseAt=0;
     _vsyncArmed=armed;
     _vsyncTargetHz=armed?(targetHz>=24&&targetHz<=240?targetHz:[self currentHostRefreshHz]):0;
     atomic_store_explicit(&_vsyncTargetHzAtomic, _vsyncTargetHz, memory_order_relaxed);
-    atomic_store_explicit(&_vsyncArmedAtomic, armed, memory_order_release);
-    atomic_store_explicit(&_vsyncHostHzAtomic, [self currentHostRefreshHz], memory_order_relaxed);
-    if (!armed) atomic_store_explicit(&_lastVsyncTickNsAtomic, 0, memory_order_relaxed);
-    if(armed && [self isWindowVisiblyPresented] && !self.displaySleeping) {
-        [self ensureDisplayLinkCreated];
-    }
     [self updateDisplayLinkPauseState];
 }
 - (void)ensureDisplayLinkCreated {
     NSScreen *screen=self.window.screen;
-    if(!self.window || !screen)return;
     CGDirectDisplayID screenID=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    if(!self.window || !screen || screenID==0)return;
     if(@available(macOS 14.0,*)) {
         if(!self.vsyncRunner) {
             self.vsyncRunner=[VIMVsyncRunner new];
@@ -797,12 +824,19 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)updateDisplayLinkPauseState {
     uint32_t hostHz=[self currentHostRefreshHz];
     atomic_store_explicit(&_vsyncHostHzAtomic, hostHz, memory_order_relaxed);
-    BOOL visible=[self isWindowVisiblyPresented] && !self.displaySleeping;
-    BOOL armed=self.vsyncArmed && visible;
-    BOOL promo=!armed && visible && hostHz>60 && self.targetRefreshRateHz>60 &&
+    BOOL foreground=[self isWindowVisiblyPresented] && [self isWindowFocused] && !self.displaySleeping;
+    // Keep the guest request across transitions, but gate callbacks locally
+    // before the asynchronous pause and QEMU's disarm message arrive.
+    BOOL armed=self.vsyncArmed && foreground;
+    atomic_store_explicit(&_vsyncArmedAtomic, armed, memory_order_release);
+    if(!armed)atomic_store_explicit(&_lastVsyncTickNsAtomic, 0, memory_order_relaxed);
+    BOOL promo=!armed && foreground && hostHz>60 && (self.targetRefreshRateHz==0 || self.targetRefreshRateHz>60) &&
         (CACurrentMediaTime()-self.lastFrameSubmittedAt)<=0.5;
     atomic_store_explicit(&_promotionActiveAtomic, promo, memory_order_relaxed);
     BOOL shouldRun=armed || promo;
+    if(shouldRun && !self.vsyncRunning) {
+        atomic_store_explicit(&_caDisplayLinkTickedAtomic, NO, memory_order_release);
+    }
     self.vsyncRunning=shouldRun;
     NSScreen *screen=self.window.screen;
     CGDirectDisplayID screenID=screen?[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]:CGMainDisplayID();
@@ -848,7 +882,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         if(!link)return;
         float maxHz=(float)hostHz;
         float prefHz=armed?(float)MIN(hostHz,MAX((uint32_t)24,self.vsyncTargetHz?:hostHz)):maxHz;
-        float minHz=MIN(prefHz, armed?(float)MIN((uint32_t)60, (uint32_t)prefHz):60.0f);
+        float minHz=armed?prefHz:60.0f;
         CAFrameRateRange range=CAFrameRateRangeMake(minHz, maxHz, prefHz);
         void (^apply)(void)=^{
             link.preferredFrameRateRange=range;
@@ -890,7 +924,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             else [oldLink invalidate];
         }
         uint32_t hostHz=[self currentHostRefreshHz];
-        if(self.window && (self.vsyncArmed || (hostHz>60 && self.targetRefreshRateHz>60))) {
+        if(self.window && (self.vsyncArmed || (hostHz>60 && (self.targetRefreshRateHz==0 || self.targetRefreshRateHz>60)))) {
             [self ensureDisplayLinkCreated];
         }
     } else if(self.window && (self.vsyncArmed || [self currentHostRefreshHz]>60)) {
@@ -1034,6 +1068,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     return resigned;
 }
 - (void)capturePNG:(void (^)(NSData *))completion {
+    NSUInteger epoch=self.displayEpoch;
     id<MTLTexture> texture=self.lastGuestTexture?:self.lastPresentedTexture;
     if(!texture||self.displaySleeping){completion(nil);return;}
     NSUInteger stride=(texture.width*4+255)&~255UL,length=stride*texture.height;
@@ -1047,12 +1082,15 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
             CGColorSpaceRef color=CGColorSpaceCreateDeviceRGB();CGContextRef context=CGBitmapContextCreate(buffer.contents,texture.width,texture.height,8,stride,color,kCGBitmapByteOrder32Little|(CGBitmapInfo)kCGImageAlphaNoneSkipFirst);CGColorSpaceRelease(color);
             if(context){CGImageRef cg=CGBitmapContextCreateImage(context);NSBitmapImageRep *image=[[NSBitmapImageRep alloc] initWithCGImage:cg];png=[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];CGImageRelease(cg);CGContextRelease(context);}
         }
-        dispatch_async(dispatch_get_main_queue(),^{completion(png);});
+        dispatch_async(dispatch_get_main_queue(),^{
+            completion(epoch==self.displayEpoch ? png : nil);
+        });
     }];[command commit];
 }
 - (BOOL)displaySleeping {return _displaySleeping||_guestDisplaySleeping;}
 - (void)retireSleepingFrame {
     if(self.displaySleeping) {
+        self.lastInputPulseAt=0;
         self.displayEpoch++;
         self.lastPresentedTexture=nil;
         self.lastGuestTexture=nil;
@@ -1244,36 +1282,80 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     if(hidden)[NSCursor hide];
     else [NSCursor unhide];
 }
+- (void)setCursorInstance:(NSCursor *)cursor {
+    if(NSCursor.currentCursor!=cursor) {
+        [cursor set];
+        self.cursorSetCount++;
+    }
+}
 - (void)applyCursorAtPoint:(NSPoint)point countReassert:(BOOL)countReassert {
     if(!self.window||self.hiddenOrHasHiddenAncestor||self.inLiveResize) {
+        self.hasCachedCursorState=NO;
         [self setHostCursorHidden:NO];
         return;
     }
     BOOL active=self.window.isKeyWindow&&NSApp.isActive;
-    if(!active||(!self.relativeMouseMode&&![self pointInsideGuestContent:point])) {
-        [self setHostCursorHidden:NO];
-        if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
-            if(NSCursor.currentCursor!=NSCursor.arrowCursor)[NSCursor.arrowCursor set];
-        } else if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor) {
-            [NSCursor.arrowCursor set];
+    BOOL relative=self.relativeMouseMode;
+    BOOL insideGuest=!relative&&[self pointInsideGuestContent:point];
+    NSInteger px=(NSInteger)llround(point.x);
+    NSInteger py=(NSInteger)llround(point.y);
+    if(!active||(!relative&&!insideGuest)) {
+        if(self.hasCachedCursorState&&!self.cachedCursorActive&&!self.cachedCursorInsideGuest&&!self.cachedCursorRelative&&!self.hostCursorHidden&&px==self.cachedCursorPixelX&&py==self.cachedCursorPixelY) {
+            return;
         }
+        [self setHostCursorHidden:NO];
+        NSCursor *applied=nil;
+        if(active&&NSMouseInRect(point,self.bounds,self.isFlipped)) {
+            applied=NSCursor.arrowCursor;
+            [self setCursorInstance:applied];
+        } else if(self.hiddenCursor&&NSCursor.currentCursor==self.hiddenCursor) {
+            applied=NSCursor.arrowCursor;
+            [self setCursorInstance:applied];
+        }
+        self.hasCachedCursorState=YES;
+        self.cachedCursorActive=active;
+        self.cachedCursorRelative=relative;
+        self.cachedCursorInsideGuest=NO;
+        self.cachedCursorHidden=NO;
+        self.cachedAppliedCursor=applied;
+        self.cachedCursorPixelX=px;
+        self.cachedCursorPixelY=py;
         return;
     }
     NSCursor *desired=[self effectiveCursor];
     BOOL shouldHide=(self.hiddenCursor!=nil&&desired==self.hiddenCursor);
+    if(self.hasCachedCursorState&&
+       self.cachedCursorActive==active&&
+       self.cachedCursorRelative==relative&&
+       self.cachedCursorInsideGuest==insideGuest&&
+       self.cachedCursorHidden==shouldHide&&
+       self.cachedAppliedCursor==desired&&
+       self.hostCursorHidden==shouldHide) {
+        return;
+    }
     if(shouldHide) {
         if(!self.hostCursorHidden&&countReassert)self.cursorReassertCount++;
         [self setHostCursorHidden:YES];
-        if(NSCursor.currentCursor!=desired)[desired set];
+        [self setCursorInstance:desired];
     } else {
         [self setHostCursorHidden:NO];
         if(NSCursor.currentCursor!=desired) {
             [desired set];
+            self.cursorSetCount++;
             if(countReassert)self.cursorReassertCount++;
         }
     }
+    self.hasCachedCursorState=YES;
+    self.cachedCursorActive=active;
+    self.cachedCursorRelative=relative;
+    self.cachedCursorInsideGuest=insideGuest;
+    self.cachedCursorHidden=shouldHide;
+    self.cachedAppliedCursor=desired;
+    self.cachedCursorPixelX=px;
+    self.cachedCursorPixelY=py;
 }
 - (void)refreshNativeCursor {
+    self.hasCachedCursorState=NO;
     [self.window invalidateCursorRectsForView:self];
     [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:NO];
 }
@@ -1281,16 +1363,19 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     [self addCursorRect:self.bounds cursor:[self effectiveCursor]];
 }
 - (void)mouseEntered:(NSEvent *)event {
+    self.hasCachedCursorState=NO;
     NSPoint p=[self convertPoint:event.locationInWindow fromView:nil];
     [self applyCursorAtPoint:p countReassert:NO];
     if(self.mouseFocusChanged)self.mouseFocusChanged(YES);
 }
 - (void)mouseExited:(NSEvent *)event {
+    self.hasCachedCursorState=NO;
     [self setHostCursorHidden:NO];
-    [NSCursor.arrowCursor set];
+    [self setCursorInstance:NSCursor.arrowCursor];
     if(self.mouseFocusChanged)self.mouseFocusChanged(NO);
 }
 - (void)cursorUpdate:(NSEvent *)event {
+    self.hasCachedCursorState=NO;
     NSPoint p=event.window==self.window?[self convertPoint:event.locationInWindow fromView:nil]:[self currentPointerLocationInView];
     [self applyCursorAtPoint:p countReassert:NO];
 }
@@ -1440,7 +1525,9 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
 - (void)mouseMoved:(NSEvent *)event {
     if(self.relativeMouseMode) {
         if(!self.window.isKeyWindow)return;
-        [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+        if(!self.hasCachedCursorState||!self.cachedCursorRelative||!self.cachedCursorActive||!self.hostCursorHidden) {
+            [self applyCursorAtPoint:[self currentPointerLocationInView] countReassert:YES];
+        }
         int dx=(int)MAX(-127,MIN(127,llround(event.deltaX))),dy=(int)MAX(-127,MIN(127,llround(event.deltaY)));
         if(dx||dy){
             [self noteGuestInputPulse];
@@ -1461,7 +1548,13 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         if(!dragging)[self applyCursorAtPoint:p countReassert:NO];
         if(!(dragging&&self.inputCaptured))return;
     } else {
-        [self applyCursorAtPoint:p countReassert:YES];
+        NSInteger px=(NSInteger)llround(p.x),py=(NSInteger)llround(p.y);
+        BOOL samePixelOrDragMove=self.hasCachedCursorState&&self.cachedCursorInsideGuest&&!self.cachedCursorRelative&&
+            self.cachedCursorActive==(self.window.isKeyWindow&&NSApp.isActive)&&
+            (dragging||(px==self.cachedCursorPixelX&&py==self.cachedCursorPixelY));
+        if(!samePixelOrDragMove) {
+            [self applyCursorAtPoint:p countReassert:YES];
+        }
     }
     [self noteGuestInputPulse];
     int x=(int)(MAX(0,MIN(1,(p.x-frame.origin.x)/frame.size.width))*32767);
@@ -1652,7 +1745,11 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
         if(superseded)superseded(NO);
         return;
     }
-    self.guestPixelSize=CGSizeMake(width,height);
+    CGSize sourceSize=CGSizeMake(width,height);
+    if(!CGSizeEqualToSize(self.guestPixelSize,sourceSize)) {
+        self.guestPixelSize=sourceSize;
+        if(self.guestPixelSizeChanged)self.guestPixelSizeChanged((uint32_t)width,(uint32_t)height);
+    }
     [self layout];
     NSUInteger drawableW=width,drawableH=height;
     // In fullscreen Direct-to-Display scanout, Apple Silicon's DCP hardware
@@ -1672,7 +1769,7 @@ static NSArray<NSArray *> *VIMModifierGroups(void) {
     CFTimeInterval now=CACurrentMediaTime();
     self.lastFrameSubmittedAt=now;
     atomic_store_explicit(&_lastFrameSubmittedAtAtomic, now, memory_order_relaxed);
-    if(!self.vsyncArmed && [self currentHostRefreshHz]>60 && self.targetRefreshRateHz>60) {
+    if(!self.vsyncArmed && [self currentHostRefreshHz]>60 && (self.targetRefreshRateHz==0 || self.targetRefreshRateHz>60)) {
         [self updateDisplayLinkPauseState];
     }
     CFTimeInterval submitted=self.measurePresentation?now:0;

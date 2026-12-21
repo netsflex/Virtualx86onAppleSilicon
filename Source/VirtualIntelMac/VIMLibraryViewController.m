@@ -163,6 +163,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 @property NSButton *pendingSetup;
 @property NSSearchField *search;
 @property NSUInteger scanGeneration;
+@property NSMutableDictionary<NSString *,VIMMachine *> *hardwareEditsDuringScan;
 @property BOOL compact;
 @property NSScrollView *scroll;
 @property NSLayoutConstraint *footerHeight;
@@ -229,7 +230,34 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     self.machines=@[];self.visibleMachines=@[];
     for(NSString *name in @[@"VIMLibraryChanged",@"VIMMachineRelocated",NSApplicationDidBecomeActiveNotification])
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh:) name:name object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(machineSettingsChanged:) name:VIMMachineSettingsChanged object:nil];
     [self reloadLibrary];
+}
+- (void)machineSettingsChanged:(NSNotification *)note {
+    // The library displays published hardware. Queued edits wait for the
+    // normal stop notification. No directory scan is needed for a row edit.
+    NSSet *keys=note.userInfo[@"PublishedKeys"];
+    if(![keys containsObject:@"CPUCount"]&&![keys containsObject:@"MemoryMiB"])return;
+    VIMMachine *writer=note.object;
+    self.hardwareEditsDuringScan[note.userInfo[@"Identifier"]]=writer;
+    for(VIMMachine *machine in self.machines) {
+        if([machine isKindOfClass:VIMUnavailableMac.class]||
+           ![machine.configuration[@"Identifier"] isEqual:note.userInfo[@"Identifier"]])continue;
+        NSUInteger row=[self.visibleMachines indexOfObjectIdenticalTo:machine];
+        if(machine!=writer) {
+            NSMutableArray *updated=[self.machines mutableCopy];
+            updated[[updated indexOfObjectIdenticalTo:machine]]=writer;
+            self.machines=updated;
+            if(row!=NSNotFound) {
+                updated=[self.visibleMachines mutableCopy];
+                updated[row]=writer;
+                self.visibleMachines=updated;
+            }
+        }
+        if(row!=NSNotFound)[self.table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:row]
+            columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,self.table.numberOfColumns)]];
+        break;
+    }
 }
 - (void)viewDidAppear {
     [super viewDidAppear];
@@ -351,8 +379,11 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         [table setDropRow:MAX(0,MIN(row,(NSInteger)self.visibleMachines.count)) dropOperation:NSTableViewDropAbove];return NSDragOperationMove;
     }
     [table setDropRow:-1 dropOperation:NSTableViewDropOn];
-    for(NSURL *URL in [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}])
-        if([URL.pathExtension.lowercaseString isEqual:@"vintelmac"])return NSDragOperationLink;
+    for(NSURL *URL in [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}]) {
+        NSString *ext=URL.pathExtension.lowercaseString;
+        if([ext isEqual:@"vintelmac"])return NSDragOperationLink;
+        if([@[@"iso",@"wim",@"esd"] containsObject:ext])return NSDragOperationCopy;
+    }
     return NSDragOperationNone;
 }
 - (BOOL)tableView:(NSTableView *)table acceptDrop:(id<NSDraggingInfo>)info row:(NSInteger)row dropOperation:(NSTableViewDropOperation)operation {
@@ -361,8 +392,11 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         return [self moveMachineAtPath:path beforeVisibleRow:row];
     }
     BOOL accepted=NO;
-    for(NSURL *URL in [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}])
-        if([URL.pathExtension.lowercaseString isEqual:@"vintelmac"]){[self registerPackageURL:URL];accepted=YES;}
+    for(NSURL *URL in [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}]) {
+        NSString *ext=URL.pathExtension.lowercaseString;
+        if([ext isEqual:@"vintelmac"]){[self registerPackageURL:URL];accepted=YES;}
+        else if([@[@"iso",@"wim",@"esd"] containsObject:ext]){[VIMNewMachineWindow showWithInstaller:URL guest:nil];accepted=YES;break;}
+    }
     return accepted;
 }
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)table pasteboardWriterForRow:(NSInteger)row {
@@ -396,6 +430,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
 - (void)reloadLibrary {
     if(!self.isViewLoaded)return;
     NSUInteger generation=++self.scanGeneration;NSURL *library=VIMLibraryLocation.machinesURL;
+    self.hardwareEditsDuringScan=[NSMutableDictionary dictionary];
     NSString *catalogKey=self.catalogKey;
     NSDictionary *known=[NSUserDefaults.standardUserDefaults dictionaryForKey:catalogKey]?:@{};
     NSArray *registered=[NSUserDefaults.standardUserDefaults arrayForKey:@"VIMRegisteredPackages"]?:@[];
@@ -445,6 +480,15 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         }];
         dispatch_async(dispatch_get_main_queue(),^{
             if(generation!=self.scanGeneration)return;
+            // A scan can read a row just before a stopped edit is published.
+            // Retain the new model without losing unrelated scan results.
+            if(self.hardwareEditsDuringScan.count)for(NSUInteger i=0;i<machines.count;i++) {
+                VIMMachine *row=machines[i];
+                if([row isKindOfClass:VIMUnavailableMac.class])continue;
+                VIMMachine *writer=self.hardwareEditsDuringScan[row.configuration[@"Identifier"]];
+                if([writer.URL isEqual:row.URL])machines[i]=writer;
+            }
+            self.hardwareEditsDuringScan=nil;
             // Retain known rows while the external library is disconnected.
             self.libraryLoaded=YES;self.machines=machines;[NSUserDefaults.standardUserDefaults setObject:updated forKey:catalogKey];[self applyFilter];
             self.notice.stringValue=error?VIMLocalized(@"library.library-unavailable-connect-its-drive-or-choose-a-library-in", @"Library unavailable. Connect its drive, or choose a library in Settings."):
@@ -608,7 +652,13 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         [menu addItemWithTitle:VIMLocalized(@"library.remove-from-library", @"Remove from Library…") action:@selector(removeSelectedMachine:) keyEquivalent:@""].target=self;return;
     }
     BOOL selectedRunning=[VIMSession isRunningMachine:self.selected];
+    BOOL selectedPaused=selectedRunning&&[VIMSession isPausedMachine:self.selected];
     [menu addItemWithTitle:selectedRunning?VIMLocalized(@"ui.show", @"Show"):VIMLocalized(@"library.start", @"Start") action:@selector(startMachine:) keyEquivalent:@""].target=self;
+    if(selectedRunning) {
+        NSMenuItem *pauseItem=[menu addItemWithTitle:selectedPaused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause") action:@selector(togglePauseSelectedMachine:) keyEquivalent:@""];
+        pauseItem.target=self;
+        pauseItem.image=[NSImage imageWithSystemSymbolName:selectedPaused?@"play.fill":@"pause.fill" accessibilityDescription:pauseItem.title];
+    }
     if(!selectedRunning&&[VIMSession machineSupportsFirmwareBootMenu:self.selected]) {
         NSString *fwTitle=[VIMSession machineSupportsSeaBIOSBootMenu:self.selected]?
             VIMLocalized(@"menu.start-to-bios-boot-menu", @"Start to BIOS Boot Menu"):
@@ -616,6 +666,7 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
         [menu addItemWithTitle:fwTitle action:@selector(startMachineToUEFIFirmware:) keyEquivalent:@""].target=self;
     }
     [menu addItemWithTitle:VIMLocalized(@"library.open-window", @"Open Window") action:@selector(openMachineWindow:) keyEquivalent:@""].target=self;
+    [menu addItemWithTitle:VIMLocalized(@"session.performance-monitor", @"Performance Monitor") action:@selector(showSelectedPerformanceMonitor:) keyEquivalent:@""].target=self;
     [menu addItemWithTitle:VIMLocalized(@"library.configure", @"Configure…") action:@selector(machineSettings:) keyEquivalent:@""].target=self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:VIMLocalized(@"library.rename", @"Rename…") action:@selector(renameMachine:) keyEquivalent:@""].target=self;
@@ -629,10 +680,21 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     if([self.selected isKindOfClass:VIMUnavailableMac.class]){[self locateUnavailable:(VIMUnavailableMac *)self.selected];return;}
     [VIMSession showMachineWindow:self.selected];
 }
+- (IBAction)showSelectedPerformanceMonitor:(nullable id)sender {
+    (void)sender;
+    if(!self.selected||[self.selected isKindOfClass:VIMUnavailableMac.class])return;
+    [VIMSession showPerformanceMonitorForMachine:self.selected relativeToWindow:self.view.window];
+}
 - (void)startMachine:(id)sender {
     if(!self.selected)return;NSError *error=nil;
     if([self.selected isKindOfClass:VIMUnavailableMac.class]){[self locateUnavailable:(VIMUnavailableMac *)self.selected];return;}
     if(![VIMSession openMachine:self.selected error:&error])VIMPresentError(error,self.view.window);[self.table reloadData];
+}
+- (void)togglePauseSelectedMachine:(id)sender {
+    (void)sender;
+    if(!self.selected||[self.selected isKindOfClass:VIMUnavailableMac.class])return;
+    [VIMSession togglePauseForMachine:self.selected];
+    [self.table reloadData];
 }
 - (void)startMachineToUEFIFirmware:(id)sender {
     if(!self.selected||[self.selected isKindOfClass:VIMUnavailableMac.class])return;
@@ -704,7 +766,15 @@ static NSString *VIMLibraryResources(VIMMachine *machine) {
     });
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if(item.action==@selector(togglePauseSelectedMachine:)) {
+        BOOL running=self.selected!=nil&&![self.selected isKindOfClass:VIMUnavailableMac.class]&&[VIMSession isRunningMachine:self.selected];
+        BOOL paused=running&&[VIMSession isPausedMachine:self.selected];
+        item.title=paused?VIMLocalized(@"menu.resume", @"Resume"):VIMLocalized(@"menu.pause", @"Pause");
+        item.image=[NSImage imageWithSystemSymbolName:paused?@"play.fill":@"pause.fill" accessibilityDescription:item.title];
+        return running;
+    }
     if(item.action==@selector(removeSelectedMachine:))return self.selected!=nil&&![VIMSession isRunningMachine:self.selected];
+    if(item.action==@selector(showSelectedPerformanceMonitor:))return self.selected!=nil&&![self.selected isKindOfClass:VIMUnavailableMac.class];
     return YES;
 }
 @end
