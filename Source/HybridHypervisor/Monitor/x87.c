@@ -1,6 +1,7 @@
-// x87 in the monitor: 80-bit arithmetic on integers, included by monitor.c. Every exception here is masked: an
-// operation with one unmasked, or one pending, goes to TCG before it starts (see x87_op), since only TCG raises #MF. So
-// each response below is the SDM's masked one, and all state is in EngineCtx.
+// x87 in the monitor: 80-bit arithmetic on integers. With CR0.NE set,
+// waiting x87 ops deliver pending #MF here. Explicit hybrid FWAIT stays
+// with TCG, which checks it correctly. Replaying other instructions
+// in TCG can lose the trap for register forms such as FLD ST(i).
 #include "x87_helper_profile.h"
 typedef unsigned __int128 u128;
 typedef int32_t i32;
@@ -1389,7 +1390,7 @@ static void x87_op(void) {
             return;
         }
         if (c->fsw & FE_ES) {
-            if (c->cr0 & 0x20) { // CR0.NE
+            if (!c->hybrid && (c->cr0 & 0x20)) { // explicit FWAIT is supported by TCG
                 deliver(16, 0, false, rip, false);
                 return;
             }
@@ -1410,20 +1411,22 @@ static void x87_op(void) {
     if (!control) {
         if (c->fsw & FE_ES) {
             // QEMU TCG does not check ES in every waiting opcode (e.g., register FLD).
-            if (c->cr0 & 0x20) { // CR0.NE
+            if (c->cr0 & 0x20) {
                 deliver(16, 0, false, rip, false);
                 return;
             }
             fp_cannot(rip, op, FB_X87, 16);
         }
-        c->fop = (u16)op;
-        c->fip = rip;
-        c->fcs = c->seg_sel[1];
-        if (mem) {
-            c->fdp = c->x[R_AD]; // shortcut: holds an fs or gs base too, which a CPU's offset wouldn't. Nothing reads
-                                 // it for meaning; upgrade if something does.
-            u32 seg = lit0 >> 16 & 3;
-            c->fds = c->seg_sel[seg == 1 ? 4 : seg == 2 ? 5 : 3];
+        if (!(lit0 & X87_DEFER_MEM_ENV)) {
+            c->fop = (u16)op;
+            c->fip = rip;
+            c->fcs = c->seg_sel[1];
+            if (mem) {
+                c->fdp = c->x[R_AD]; // shortcut: holds an fs or gs base too, which a CPU's offset wouldn't. Nothing reads
+                                     // it for meaning; upgrade if something does.
+                u32 seg = lit0 >> 16 & 3;
+                c->fds = c->seg_sel[seg == 1 ? 4 : seg == 2 ? 5 : 3];
+            }
         }
     }
     c->elr += 12;
@@ -1815,19 +1818,19 @@ static void x87_op(void) {
 // fxsave and fxrstor, in 64-bit (REX.W, x22 set) or 32-bit format. Leaves bytes 416 up alone, as the CPU does: software
 // may keep its own there.
 static void do_fx(bool save) {
-    if (save)
-        x87_flush_fast_cache();
-    else
-        c->fp_d_valid = 0;
     u8 *area = me->fx_area;
     u64 va = c->x[R_S0], here = rip_here(c->elr - 4);
     bool wide = (c->x[R_S2] & 1) != 0;
     bool is_xsave = (c->x[R_S2] & 2) != 0;
-    if (c->cr0 & 0xC) {
+    if (c->cr0 & (is_xsave ? 8ULL : 0xCULL)) {
         c->stat_nm++;
         deliver(7, 0, false, here, false);
         return;
     }
+    if (save)
+        x87_flush_fast_cache();
+    else
+        c->fp_d_valid = 0;
     if (is_xsave && !(c->cr4 & (1ULL << 18)))
         stop(c->hybrid ? STOP_FALLBACK : STOP_UNSUPPORTED, here, c->hybrid ? FB_FX : 12, va, 0);
     if ((c->hybrid && !is_xsave && !(c->cr4 & 0x200)) || (c->efer & (1ULL << 14)))

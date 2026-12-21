@@ -7,6 +7,7 @@
 #include "engine_abi.h"
 #include "compat_segments.h"
 #include "monitor-code-fault.h"
+#include "hlt-poll.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -2045,6 +2046,8 @@ static inline u32 view_mode(void) {
     u32 m = c->cpl | (c->compat ? 4u : 0u) | (is_legacy32() ? 8u : 0u) | (is_pae32() ? 16u : 0u);
     if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL))
         m |= 32u;
+    if (c->cr0 & 0xCULL)
+        m |= 64u;
     return m;
 }
 
@@ -3255,7 +3258,9 @@ static void pt_slot_changed_impl(u64 gpa_slot, bool same64, bool has_old_next, u
             if (d->level == 1 && (k0 >> 8) != ((d->va_base >> 30) & 3u))
                 continue;
         }
-        if (!v_nonpae32 && !(v_pae32 && d->level == 3) && has_old_next && pte_arch_same(old_val, next_val, d->level))
+        if (!v_nonpae32 && !(v_pae32 && d->level == 3) && has_old_next &&
+            pte_arch_same(old_val, next_val, d->level) &&
+            !(d->level == 0 && (old_val & X_A) && !(next_val & X_A) && (t[i] & PTE_X_MARK)))
             continue;
         // A user table of an address space no vCPU is in: it is being torn down or its frame reused, and every store would trap. It refills if that address space ever runs.
         bool nobody_home = shadow_desc_nobody_home(d);
@@ -3704,9 +3709,14 @@ static u32 apic_ppr(void) {
 }
 
 static inline bool apic_host_irr_any(void) {
-    for (int i = 0; i < 8; i++)
-        if (__atomic_load_n(&c->apic_host_irr[i], __ATOMIC_ACQUIRE))
-            return true;
+    const u64 *irr64 = (const u64 *)c->apic_host_irr;
+    if ((__atomic_load_n(&irr64[0], __ATOMIC_RELAXED) |
+         __atomic_load_n(&irr64[1], __ATOMIC_RELAXED) |
+         __atomic_load_n(&irr64[2], __ATOMIC_RELAXED) |
+         __atomic_load_n(&irr64[3], __ATOMIC_RELAXED)) != 0ULL) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return true;
+    }
     return false;
 }
 
@@ -4965,6 +4975,14 @@ static bool handle_data_abort_pt_write_concurrent(u64 far, const Walk *w_in, u32
                 any_arch_diff = true;
     } else {
         any_arch_diff = !pte_arch_same(old_val, next_val, lvl);
+        if (!any_arch_diff && lvl == 0u && (old_val & X_A) && !(next_val & X_A)) {
+            for (u32 k = 0; k < nm; k++) {
+                if (m_flags[k] & 4u) {
+                    any_arch_diff = true;
+                    break;
+                }
+            }
+        }
     }
 
     if (run_zap && any_arch_diff) {
@@ -5220,6 +5238,8 @@ static void handle_data_abort(bool lower) {
         u64 cur_end = cur_b ? (cur_start + (u64)cur_b->arm_words * 4ULL) : 0ULL;
         if (!me->wrap_single_arm || !cur_b || c->elr < cur_start || c->elr >= cur_end || cur_start != me->wrap_single_arm) {
             t2_sync_on_trap();
+            for (int i = 0; i < 8; i++)
+                c->x[i] = (u32)c->x[i];
             event_delivered = false;
             code_cache_reset = false;
             u64 single_arm = translate_here(here, 0, 0, true);
@@ -5371,10 +5391,12 @@ static void handle_data_abort(bool lower) {
                 u32 s1 = __atomic_load_n(&mon_lock_word, __ATOMIC_ACQUIRE);
                 u32 ms1 = c->global_mon_lock ? 0u : __atomic_load_n(&mirror_locks[mb].word, __ATOMIC_ACQUIRE);
                 u64 peek = __atomic_load_n(slot8, __ATOMIC_ACQUIRE);
-                bool arch_same = (peek & X_P) && (((peek ^ val) & X_ARCH_ALL) == 0);
+                bool arch_same = (peek & X_P) && (((peek ^ val) & X_ARCH_ALL) == 0) &&
+                                 !((peek & X_A) && !(val & X_A));
                 bool pop_new = !(peek & X_P) && (val & X_P) &&
                                ((val & X_ADDR) >= 0x1000ULL) && ((val & X_ADDR) < c->ram_size) &&
-                               !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE);
+                               !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) &&
+                               !c->keeper_inactive_guard;
                 if (arch_same || pop_new) {
                     u64 expected = peek;
                     if (__atomic_compare_exchange_n(slot8, &expected, val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
@@ -5398,10 +5420,12 @@ static void handle_data_abort(bool lower) {
                 u64 rs_v = rs == 31 ? 0 : c->x[rs], rt_v = rt == 31 ? 0 : c->x[rt];
                 u32 s1 = __atomic_load_n(&mon_lock_word, __ATOMIC_ACQUIRE);
                 u32 ms1 = c->global_mon_lock ? 0u : __atomic_load_n(&mirror_locks[mb].word, __ATOMIC_ACQUIRE);
-                bool arch_same = (rs_v & X_P) && (((rs_v ^ rt_v) & X_ARCH_ALL) == 0);
+                bool arch_same = (rs_v & X_P) && (((rs_v ^ rt_v) & X_ARCH_ALL) == 0) &&
+                                 !((rs_v & X_A) && !(rt_v & X_A));
                 bool pop_new = !(rs_v & X_P) && (rt_v & X_P) &&
                                ((rt_v & X_ADDR) >= 0x1000ULL) && ((rt_v & X_ADDR) < c->ram_size) &&
-                               !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE);
+                               !(s1 & 1u) && !(ms1 & 1u) && !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) &&
+                               !c->keeper_inactive_guard;
                 if (arch_same || pop_new) {
                     u64 expected = rs_v;
                     bool changed = __atomic_compare_exchange_n((u64 *)RAM(w.gpa), &expected, rt_v,
@@ -6369,11 +6393,10 @@ static void host_resync(void) {
         c->avx_active = 1;
     } else {
         c->avx_active = 0;
-        if (c->compat || !(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL)) {
-            // Keep v16..v23 untouched in legacy32 (AVX off) unless zeroing 64-bit idle AVX.
-        } else {
+        // A 32-bit guest can read a zero YMM high half before its first
+        // vector write after a TCG handoff. x87 uses d8..d15 independently.
+        if ((c->cr4 & (1ULL << 18)) && (c->xcr0 & 4ULL))
             mon_ymm_zero();
-        }
     }
     mon_sync_fp_mode();
     if (c->mon_fp_mode & MON_FP_RES_X87)
@@ -7017,8 +7040,15 @@ static void do_far(void) {
         // kernel jumps stay entirely within the Engine.
         if (privilege == 0 && !(c->seg_sel[SEG_SS] & ~3u))
             stop(STOP_UNSUPPORTED, here, 18, sel, cd);
-        if (!compat_entry_ok(cd, c->seg_sel[SEG_SS], privilege, here))
+        // In 32-bit protected mode a same-privilege far transfer only
+        // reloads CS. LGDT may have just replaced the entry for the cached
+        // SS (e.g. early i386 Linux). Reading it again can invent a #GP.
+        if (is_legacy32()) {
+            if (!desc_flat(cd) || engine_compat_segments_bad(c->seg_bad, privilege))
+                stop(STOP_UNSUPPORTED, here, 8, sel, cd);
+        } else if (!compat_entry_ok(cd, c->seg_sel[SEG_SS], privilege, here)) {
             return;
+        }
         off = (u32)off;
     } else if (!canonical(off)) {
         raise_gp(0, here);
@@ -7054,7 +7084,7 @@ static void do_mov_seg(void) {
         x86_ud();
         return;
     }
-    bool validate = c->compat || c->model_kernel;
+    bool validate = c->compat || (c->model_kernel && c->gdtr_limit != 0);
     bool got = !null && desc_read(sel, &d);
     if (!null && !got && (validate || sr >= SEG_FS)) {
         raise_gp(sel & ~3u, here);
@@ -7241,12 +7271,13 @@ static void do_mov_cr_write(void) {
     u64 here = rip_here(c->elr - 4);
     bool leg32 = is_legacy32();
     switch (cr) {
-        case 0:
+        case 0: {
             if (leg32)
                 v = (u32)v;
             if ((v & 0x80000001ULL) != 0x80000001ULL)
                 stop(STOP_UNSUPPORTED, here, 10, v, 0); // paging or protection off
-            if ((c->cr0 ^ v) & (1ULL << 16)) {
+            u64 old_cr0 = c->cr0;
+            if ((old_cr0 ^ v) & (1ULL << 16)) {
                 c->cr0 = v;
                 mon_lock();
                 shadow_drop_all();
@@ -7256,7 +7287,15 @@ static void do_mov_cr_write(void) {
             }
             fp_trap_sync();
             mon_sync_fp_mode();
+            if ((old_cr0 ^ v) & 0xCULL) {
+                view_switch(cr3_key(c->cr3), view_mode());
+                u64 next = next_rip_lit();
+                if (c->hybrid && dr_state_needs_tcg(c->dr))
+                    stop(STOP_FALLBACK, next, FB_DR, 0, c->cr0);
+                c->elr = translate_here(next, 0, 0, false);
+            }
             break;
+        }
         case 2:
             c->cr2 = leg32 ? (u32)v : v;
             break;
@@ -7288,8 +7327,7 @@ static void do_mov_cr_write(void) {
                 }
                 if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL)) {
                     c->avx_active = 0;
-                    if (!is_legacy32())
-                        mon_ymm_zero();
+                    mon_ymm_zero();
                 }
                 mon_sync_fp_mode();
                 view_switch(cr3_key(c->cr3), view_mode());
@@ -7301,6 +7339,8 @@ static void do_mov_cr_write(void) {
             break;
         }
         case 8: {
+            if (c->hybrid && !c->apic_enabled && !c->hybrid_apic_base_msr)
+                stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CR8, 0, 0);
             u32 new_tpr = (u32)(v & 15) << 4;
             if (c->hybrid) {
                 hybrid_apic_tpr_write(new_tpr);
@@ -8473,9 +8513,10 @@ static u32 mxcsr_read(void) {
     return v;
 }
 
-// CR0.TS: lazy FP switching in a real kernel relies on #NM. FPEN traps EL0's SIMD to EL1, whichever x86 instruction it belongs to.
+// Keep CPACR_EL1.FPEN=3 permanently enabled: CR0.TS / CR0.EM trapping is enforced at zero hotpath overhead
+// by dual-view translation (FP_TRAP view bit), allowing pure-integer NEON (v24..v31) to run trap-free under TS=1.
 static void fp_trap_sync(void) {
-    WSR(cpacr_el1, (c->cr0 & 8) ? 1ULL << 20 : 3ULL << 20);
+    WSR(cpacr_el1, 3ULL << 20);
     __asm__ volatile("isb");
 }
 
@@ -8988,9 +9029,6 @@ static void rep_page_service(bool movs) {
 }
 // ---- End experimental page REP service ----
 
-#define HLT_POLL_STEP_TICKS 360u  // 15 us initial step on rapid (<100 us) wakeups
-#define HLT_POLL_MAX_TICKS  1920u // 80 us max adaptive poll window
-#define HLT_FAST_WAKE_TICKS 2400u // < 100 us sleep+ISR grows poll; >= 100 us resets to 0 for zero idle burn
 static bool retry_unknown_code_fetch(void) {
     // See engine_code_fetch_can_retry: a stale fetch of translated code that
     // another vCPU has just written. Re-synchronize this executing alias and
@@ -9377,19 +9415,17 @@ void mon_sync(void) {
                 u64 hlt_rip = rip_here(c->elr - 4);
                 u64 next = next_rip_lit();
                 if (c->hybrid) {
-                    // Adaptive KVM-style halt polling: grow up to 80 us only during rapid (<100 us) IPI/IO ping-pong;
-                    // drop immediately to 0 ticks on genuine idle/timer/VSync sleeps (>=100 us) to save watts.
+                    // Poll only after short wakes. Preserve the STIMER deadline and
+                    // stop polling on a real sleep, including a spurious long wake.
+                    HltPollPolicy poll = hlt_poll_policy(c->hybrid_xp_smp != 0, c0->vcpu_count);
+                    if (me->hlt_poll_cur > poll.cap)
+                        me->hlt_poll_cur = poll.cap;
                     u64 entry_cnt = RSR(cntvct_el0);
                     if (me->hlt_sleep_enter_cnt != 0) {
                         // Previous HLT took the FB_HLT fallback path.
                         u64 wake_delta = entry_cnt - me->hlt_sleep_enter_cnt;
                         me->hlt_sleep_enter_cnt = 0;
-                        if (wake_delta < HLT_FAST_WAKE_TICKS) {
-                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
-                        } else {
-                            me->hlt_poll_cur = 0;
-                        }
+                        me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, wake_delta, true);
                     }
                     // Fall back to TCG FB_HLT when IF=0 (e.g. cli;hlt waiting on NMI/INIT/SIPI/shutdown)
                     // or while single-stepping.
@@ -9413,10 +9449,11 @@ void mon_sync(void) {
                             if (st_dl != 0 && st_dl < until)
                                 until = st_dl;
                             while (!apic_host_irr_any() &&
-                                   !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                                   !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE) &&
+                                   !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                                   !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED) &&
                                    RSR(cntvct_el0) < until)
                                 __asm__ volatile("yield");
+                            __atomic_thread_fence(__ATOMIC_ACQUIRE);
                             __atomic_store_n(&c->hybrid_hlt_polling, 0u, __ATOMIC_SEQ_CST);
                             hv_stimer_check();
                             apic_merge_host();
@@ -9424,8 +9461,7 @@ void mon_sync(void) {
                         if (apic_ready_vector()) {
                             if (did_poll) {
                                 c->stat_hlt_polled++;
-                                u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                                me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                                me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
                             }
                             c->elr = translate_here(next, 0, 0, false);
                             break;
@@ -9434,8 +9470,7 @@ void mon_sync(void) {
                             sync_host_irq(true); // HLT retires before accepting the wake interrupt
                             if (c->irq_pending && did_poll) {
                                 c->stat_hlt_polled++;
-                                u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                                me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
+                                me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, 0, true);
                             }
                         }
                     }
@@ -9509,20 +9544,16 @@ void mon_sync(void) {
                             if (rem_dl != 0 && rem_dl > now_c && (rem_dl - now_c) <= 1200ULL) {
                                 while (RSR(cntvct_el0) < rem_dl &&
                                        !apic_host_irr_any() &&
-                                       !__atomic_load_n(&c->irq_line, __ATOMIC_ACQUIRE) &&
-                                       !__atomic_load_n(&c->stop_requested, __ATOMIC_ACQUIRE))
+                                       !__atomic_load_n(&c->irq_line, __ATOMIC_RELAXED) &&
+                                       !__atomic_load_n(&c->stop_requested, __ATOMIC_RELAXED))
                                     __asm__ volatile("yield");
+                                __atomic_thread_fence(__ATOMIC_ACQUIRE);
                                 hv_stimer_check();
                             }
                         }
                         apic_merge_host();
                         bool woke_irq = apic_ready_vector() != 0 || c->irq_pending != 0;
-                        if (sleep_ticks >= HLT_FAST_WAKE_TICKS) {
-                            me->hlt_poll_cur = 0;
-                        } else if (woke_irq) {
-                            u32 grown = me->hlt_poll_cur ? me->hlt_poll_cur * 2u : HLT_POLL_STEP_TICKS;
-                            me->hlt_poll_cur = grown <= HLT_POLL_MAX_TICKS ? grown : HLT_POLL_MAX_TICKS;
-                        }
+                        me->hlt_poll_cur = hlt_poll_after_wake(poll, me->hlt_poll_cur, sleep_ticks, woke_irq);
                         if (woke_irq)
                             break;
                     }
@@ -9568,7 +9599,7 @@ void mon_sync(void) {
                     c->req_a[1] = subleaf;
                     c->req_a[2] = ((u64)(u32)c->x[2] << 32) | (u32)c->x[3];
                     hostcall(HC_CPUID);
-                    if (leaf == 0 && !c->cpuid0_cached) {
+                    if (!smp && leaf == 0 && !c->cpuid0_cached) {
                         c->cpuid0_eax_ebx = ((u64)(u32)c->req_r[1] << 32) | (u32)c->req_r[0];
                         c->cpuid0_ecx_edx = ((u64)(u32)c->req_r[3] << 32) | (u32)c->req_r[2];
                         c->cpuid0_cached = 1;
@@ -9667,6 +9698,8 @@ void mon_sync(void) {
                         c->x[R_S0] = c->cr4;
                         break;
                     case 8:
+                        if (c->hybrid && !c->apic_enabled && !c->hybrid_apic_base_msr)
+                            stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CR8, 0, 0);
                         c->x[R_S0] = c->apic_tpr >> 4;
                         break;
                     default:
@@ -9686,11 +9719,42 @@ void mon_sync(void) {
             case SVC_INVPCID:
             case SVC_WBINVD:
                 break; // the shadow is always in step: see the CR3 note
-            case SVC_CLTS:
+            case SVC_CLTS: {
                 if (c->clts_on_host)
                     stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_CLTS, 0, 0);
+                u64 old_cr0 = c->cr0;
                 c->cr0 &= ~8ULL;
                 fp_trap_sync();
+                mon_sync_fp_mode();
+                if (old_cr0 & 8ULL) {
+                    view_switch(cr3_key(c->cr3), view_mode());
+                    c->elr = translate_here(next_rip_lit(), 0, 0, false);
+                }
+                break;
+            }
+            case SVC_NM:
+                c->stat_nm++;
+                deliver(7, 0, false, rip_here(c->elr - 4), false);
+                break;
+            case SVC_SIMD_TRAP:
+                if (c->cr0 & 4ULL) {
+                    if (c->hybrid)
+                        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_UD, 0, 0);
+                    x86_ud();
+                } else {
+                    c->stat_nm++;
+                    deliver(7, 0, false, rip_here(c->elr - 4), false);
+                }
+                break;
+            case SVC_AVX_TRAP:
+                if (c->cr0 & 8ULL) {
+                    c->stat_nm++;
+                    deliver(7, 0, false, rip_here(c->elr - 4), false);
+                } else {
+                    if (c->hybrid)
+                        stop(STOP_FALLBACK, rip_here(c->elr - 4), FB_UD, 0, 0);
+                    x86_ud();
+                }
                 break;
             case SVC_LGDT:
                 c->gdtr_base = is_legacy32() ? (u32)c->x[R_S0] : c->x[R_S0];
@@ -9875,7 +9939,11 @@ void mon_sync(void) {
                 // clock crosses the next tick (<=279 ns, bounded at 64 CNTVCT ticks / ~2.67 us before falling back).
                 if (c->hybrid && n == SVC_IN && c->x[R_S1] == 4ULL) {
                     u32 pm_port = __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED);
-                    if (pm_port != 0u && port == (u16)pm_port) {
+                    // Keep XP's per-CPU HAL calibration on a single clock (the ACPI device
+                    // via HC_PORT). Even one bad sample across fast/slow handoffs can
+                    // disqualify the timer for every remaining AP. pin[1] is zero until
+                    // this vCPU first enters a CPL3 view and stays populated thereafter.
+                    if (pm_port != 0u && port == (u16)pm_port && (!is_legacy32() || me->pin[1])) {
                         u32 s1 = __atomic_load_n(&c0->pmtmr_fast_seq, __ATOMIC_ACQUIRE);
                         if (!(s1 & 1u) && __atomic_load_n(&c0->pmtmr_fast_port, __ATOMIC_RELAXED) == (u32)port) {
                             i64 off_ns = c0->pmtmr_fast_offset_ns;
@@ -9973,7 +10041,7 @@ void mon_sync(void) {
                 do_fx(false);
                 if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL))
                     c->avx_active = 0;
-                if (!c->avx_active && !is_legacy32())
+                if (!c->avx_active)
                     mon_ymm_zero();
                 mon_sync_fp_mode();
                 view_switch(cr3_key(c->cr3), view_mode());
@@ -10009,15 +10077,14 @@ void mon_sync(void) {
                 if (op == 2) {
                     if (!(c->cr4 & (1ULL << 18)) || !(c->xcr0 & 4ULL))
                         c->avx_active = 0;
-                    if (!c->avx_active && !is_legacy32())
+                    if (!c->avx_active)
                         mon_ymm_zero();
                     mon_sync_fp_mode();
                     view_switch(cr3_key(c->cr3), view_mode());
                     break;
                 }
                 memset(c->ymm_hi, 0, 256);
-                if (!is_legacy32())
-                    mon_ymm_zero();
+                mon_ymm_zero();
                 c->avx_active = 0;
                 mon_sync_fp_mode();
                 view_switch(cr3_key(c->cr3), view_mode());
@@ -10038,26 +10105,9 @@ void mon_sync(void) {
             default:
                 stop(STOP_UNSUPPORTED, 0, 15, n, c->elr);
         }
-    } else if (ec == 0x07) { // SIMD with CR0.TS set
-        if (in_rep_stub(c->elr)) { // no x86 FP here, only rep stos's stub, which hybrid mode does not use: on with the plain loop at the call site
-            c->elr = c->x[R_LR];
-        } else if (in_code_cache(c->elr, 16) &&
-                   *(const u32 *)c->elr == 0x9E67023Bu &&
-                   *(const u32 *)(c->elr + 4) == 0x0E205B7Bu &&
-                   *(const u32 *)(c->elr + 8) == 0x0E31BB7Bu &&
-                   *(const u32 *)(c->elr + 12) == 0x1E260376u) {
-            // Ring-3 hardware POPCNT trapped because CR0.TS=1; x86 POPCNT never raises #NM.
-            // Compute exact 64-bit integer popcount in EL1 without touching NEON and advance past the 4-word sequence.
-            u64 v = c->x[R_S1];
-            v = v - ((v >> 1) & 0x5555555555555555ULL);
-            v = (v & 0x3333333333333333ULL) + ((v >> 2) & 0x3333333333333333ULL);
-            v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
-            c->x[R_S2] = (v * 0x0101010101010101ULL) >> 56;
-            c->elr += 16;
-        } else {
-            c->stat_nm++;
-            deliver(7, 0, false, rip_here(c->elr), false);
-        }
+    } else if (ec == 0x07) { // defensive fallback: CPACR_EL1.FPEN=3 is permanently on
+        c->stat_nm++;
+        deliver(7, 0, false, rip_here(c->elr), false);
     } else if (ec == 0x32) { // software step
         if (pt_step_slot)
             shadow_write_finish();
@@ -10164,8 +10214,7 @@ void mon_init(void) {
         c->avx_active = 1;
     } else {
         c->avx_active = 0;
-        if (!is_legacy32())
-            mon_ymm_zero();
+        mon_ymm_zero();
     }
     mon_sync_fp_mode();
     if (c->mon_fp_mode & MON_FP_RES_X87)

@@ -234,6 +234,7 @@ bool ext_insn_s4_free(const Insn *in);
 u16 ext_insn_written_gprs(const Insn *in);
 u16 ext_insn_used_gprs(const Insn *in);
 bool ext_insn_t2_forbidden(const Insn *in);
+bool ext_insn_uses_ad_scratch(const Insn *in);
 bool ext_avx_is_active(void);
 bool ext_insn_vec_rw(const Insn *in, u16 *out_read, u16 *out_write);
 bool ext_insn_pure_vec_load_store(const Insn *in, bool *out_is_load, u8 *out_vreg, u8 *out_bytes);
@@ -245,10 +246,13 @@ void ext_emit_licm_vec_materialize(int dst_xreg, int dst_bytes, int src_vr_lo, i
 extern bool tr_profile_shift_helpers;
 extern bool tr_inline_shr8;
 extern bool tr_page_rep;
+bool tr_is_fp_trap(void);
+bool tr_use_native_l1(int cpl, bool compat);
+bool ext_insn_is_pure_gpr(u16 mnem);
 extern _Thread_local int tr_cpl;
 extern _Thread_local bool tr_compat; // the block being built is 32-bit user code
 extern _Thread_local bool tr_t2_mode; // true on Tier-2 background optimizer thread
-extern _Thread_local bool tr_t2_same_page_mem; // true while emitting same-page-guarded T2 fast path
+extern _Thread_local bool tr_t2_same_page_mem; // true only when this T2 memory operand has a page guard
 extern _Thread_local bool tr_single_step; // true while compiling a single-step fallback block
 static inline void E(u32 v) { *tr_cc++ = v; }
 
@@ -259,6 +263,7 @@ u64 tr_cc_va(const u32 *p);
 #define T2_MAX_PAGES 3U
 #define T2_MAX_IC_SITES 4U
 #define T2_MAX_STUB_RELOCS 16U
+#define T2_MAX_BAIL 24U
 
 typedef struct {
     u64 page_va;   // 4KB-aligned guest VA
@@ -300,6 +305,7 @@ void t2_register_loop_mp(u32 t1_idx, u32 part, u32 p0_slot, u32 entry_word, u32 
                          u32 patch_word, u64 entry_rip, u64 head_rip, const T2RegionPages *rp,
                          u32 key, u8 cpl, bool compat, u64 epoch);
 void t2_on_kill(u32 t1_idx);
+bool t2_kill_hist_cooled(u32 key, u64 head_rip);
 void t2_on_flush(bool everything, int evicted_p0_slot, bool reset_t2_p0, u64 new_epoch0, u64 new_epoch1);
 bool t2_enabled(void);
 bool t2_eager_mode(void);
@@ -311,9 +317,11 @@ bool t2_x87_res_enabled(void);
 bool t2_multipage_enabled(void);
 bool t2_ic_enabled(void);
 bool t2_aot_direct_enabled(void);
+u16 t2_aot_region_flags(const T2RegionPages *rp);
 void t2_note_aot_direct(bool is_multipage);
 void t2_mark_promoted(u32 t1_idx);
 u16 t2_ablation_flags(void);
+u64 t2_process_modes(void);
 void t2_eager_promote_now(u32 t1_idx);
 void t2_trigger_priority_promote(u32 t1_idx);
 void t2_quiesce_for_exit(void);
@@ -321,7 +329,9 @@ void tr_t2_set_snapshot(u64 base_va, const u8 *bytes, u32 len);
 void tr_t2_set_snapshot_slices(int cnt, const u64 *base_vas, const u8 *const *ptrs, const u32 *lens);
 void tr_t2_clear_snapshot(void);
 u64  tr_t2_ic_lookup_target(u32 key, u64 site_rip, u32 hint_pic_slot);
+u64  tr_t2_ic_lookup_target_ex(u32 key, u64 site_rip, u32 hint_pic_slot, bool *out_poly);
 bool tr_t2_lookup_code_frame(u16 view, u8 cpl, bool compat, u64 va, u64 *out_frame_gpa);
+bool tr_t2_loop_alive_for_anchor(u32 t1_idx, u32 part, u32 p0_slot, u64 epoch, u32 patch_word);
 bool tr_t2_publish(u32 t1_idx, u32 part, u32 p0_slot, u64 start_epoch, u64 head_rip,
                    u32 key, u8 cpl, bool compat, u32 patch_word, u64 frame0,
                    u16 snap_off, u16 snap_len, const u8 *snap_bytes,
@@ -337,7 +347,7 @@ u8 tr_insn_reads(const Insn *in);
 void tr_update_zext(const Insn *in);
 bool tr_ad_page_safe_op(u8 op);
 bool tr_is_monitor_or_stop_op(u8 op);
-bool tr_try_emit_pair64(const Insn *in, const Insn *nx, int live_next);
+bool tr_try_emit_pair64(const Insn *in, const Insn *nx, int live_next, bool pair_page_safe);
 
 // ---- AArch64 encoders, integer ----
 static inline void add_imm(int sf, int sub, int s, int rd, int rn, u32 imm) {
@@ -494,6 +504,7 @@ typedef struct {
     bool *overflow;
 } TrX87PcMapCtx;
 void tr_x87_pcm_cb(void *vctx, u64 insn_rip);
+bool x87_nonres_fast(void);
 void x87_set_resident_mode(bool resident);
 void ext_set_avx_mode(bool avx_cap, bool avx_active);
 typedef struct {
@@ -578,11 +589,12 @@ extern bool tr_aot_active;
 extern _Thread_local AotCapture tr_aot_cap;
 extern _Thread_local u32 *tr_aot_block_start;
 u32 t2_ablation_bits(void);
-void tr_aot_record_t2(u64 frame0, u64 head_rip, u8 cpl, bool compat,
+void tr_aot_record_t2(u64 frame0, const u8 snapshot[4096], u64 head_rip, u8 cpl, bool compat,
                       const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                       const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
                       const AotCapture *cap);
-void tr_aot_record_t2_mp(const T2RegionPages *rp, u64 head_rip, u64 pcm_base_rip, u8 cpl, bool compat,
+void tr_aot_record_t2_mp(const T2RegionPages *rp, const u8 *const *expected,
+                         u64 head_rip, u64 pcm_base_rip, u8 cpl, bool compat,
                          const u32 *code, u32 code_words, const PcMap *pcm, u32 pcm_count,
                          const T2TrapMeta *trap_meta, const u32 *bail_sites, u32 bail_cnt,
                          const AotCapture *cap);

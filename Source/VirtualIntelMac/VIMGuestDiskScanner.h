@@ -37,13 +37,13 @@ void vim_free_guest_exe_list(VIMGuestExeList *list);
 #define VIM_HVPRIO_VERSION 1U
 
 /// Strictly read-only PE executable code-page XXH64 hash extractor (RAW + QCOW2, MBR + GPT NTFS).
-/// Matches each .exe or explicit .dll target in exeNames[0..exeCount-1] (case-insensitive basename, or path
-/// suffix if '/' or '\' present), automatically expands every matched .exe's companion .dll closure (same dir +
-/// 1-level child dirs for non-system directories) and 1-hop PE32/PE32+ Import + Delay-Load Import DLLs (resolved
-/// locally and against arch-matched \Windows\System32 or \Windows\SysWOW64 with API-Set mapping), reconstructs
-/// every 4096-byte virtual page of executable sections as Windows maps them, computes the exact HVDBT
-/// aot_hash_page() XXH64, deduplicates (keeping max tier), and atomically writes an HVPRIO01 sidecar file to
-/// outBinPath. outMatchedExes reports total matched PE modules (matched targets + companion/imported DLLs).
+/// Live priority matches explicit .exe and .dll targets by case-insensitive basename or path suffix.
+/// Selected targets (even under Windows) keep their requested tier. Non-system executables also
+/// include eligible local companions in their directory and one level below. Automatic discovery
+/// excludes Windows core DLL names and never promotes System32/SysWOW64 dependencies by import.
+/// Reconstructs executable 4096-byte virtual pages, hashes them with aot_hash_page() XXH64,
+/// deduplicates at the highest tier and atomically writes HVPRIO01 to outBinPath.
+/// outMatchedExes counts selected modules and included companions.
 /// Returns 0 on success, -1 on open/format/IO error.
 int VIMGuestDiskExtractPriorityPageHashes(const char *diskPath,
                                           const char *const *exeNames,
@@ -73,9 +73,12 @@ typedef struct {
 } VIMGuestExtractedPEList;
 
 /// Strictly read-only (O_RDONLY) extractor of matched priority .exe/.dll binaries and their companion/imported
-/// .dll closure from RAW/QCOW2 NTFS disk images into a host staging directory (e.g. for offline Tier-3 LLVM
-/// optimization). Extracts matched targets and non-system companion DLLs first, then imported system DLLs,
-/// enforcing maxTotalBytes (default 512 MiB when 0) and maxSingleFileBytes (default 256 MiB when 0).
+/// .dll closure from RAW/QCOW2 NTFS disk images into a host staging directory (e.g. for offline PE
+/// optimization). Offline extraction keeps selected targets and local companions first, then
+/// resolves one hop of imports and delay imports (including API sets) for the matching architecture.
+/// A Windows DLL reached only through imports is capped at High, even for a Max target.
+/// Explicitly selected system DLLs keep their requested tier.
+/// Limits are maxTotalBytes (default 512 MiB when 0) and maxSingleFileBytes (default 256 MiB when 0).
 /// Returns 0 on success, -1 on invalid args or open/format/IO error (details in outList->error).
 int VIMGuestDiskExtractPriorityPEFiles(const char *diskPath,
                                        const char *const *exeNames,
@@ -87,6 +90,30 @@ int VIMGuestDiskExtractPriorityPEFiles(const char *diskPath,
                                        VIMGuestExtractedPEList *outList);
 
 void VIMGuestFreeExtractedPEList(VIMGuestExtractedPEList *list);
+
+#define VIM_HVPRIO_TIER_HIGH   1U  /* Tier-2 fast promotion */
+#define VIM_HVPRIO_TIER_MAX    2U  /* Tier-2 + AOT Pin */
+
+/// Strictly read-only (O_RDONLY) per-process executable 4KB page XXH64 hash extractor.
+/// Splits hashes cleanly into:
+///   - outOwnHashes: sorted unique executable page hashes of exeName + non-system companion DLLs
+///   - outSysHashes: sorted unique executable page hashes of imported System32/SysWOW64 DLLs (disjoint from own)
+///   - outOwnModules: deduplicated basenames of matched own modules (e.g. "7zFM.exe", "7z.dll")
+/// Any output pointer may be NULL when not needed.
+/// Returns 0 on success (including when 0 modules matched), -1 on invalid args or open/format/IO error.
+int VIMGuestDiskExtractProcessPageHashes(const char *diskPath,
+                                         const char *exeName,
+                                         uint64_t **outOwnHashes,
+                                         size_t *outOwnCount,
+                                         uint64_t **outSysHashes,
+                                         size_t *outSysCount,
+                                         char ***outOwnModules,
+                                         size_t *outOwnModuleCount);
+
+void VIMGuestFreeProcessPageHashes(uint64_t *ownHashes,
+                                   uint64_t *sysHashes,
+                                   char **ownModules,
+                                   size_t ownModuleCount);
 
 #ifdef __cplusplus
 }

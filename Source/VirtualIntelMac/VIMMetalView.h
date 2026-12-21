@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) NSDragOperation (^dragUpdatedHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
 @property(nonatomic, copy, nullable) void (^dragExitedHandler)(void);
 @property(nonatomic, copy, nullable) BOOL (^dragDropHandler)(NSArray<NSURL *> *fileURLs, CGPoint guestPoint);
+/// Main-thread notification for a change in source dimensions, before host scaling.
+@property(nonatomic, copy, nullable) void (^guestPixelSizeChanged)(uint32_t width, uint32_t height);
 @property(nonatomic, readonly) CGSize currentGuestPixelSize;
 + (BOOL)convertViewPoint:(NSPoint)viewPoint
             inViewBounds:(CGRect)viewBounds
@@ -28,6 +30,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (uint32_t)currentHostRefreshHz;
 /// Explicit diagnostic only; the session reports the normal QMP input reply.
 @property(nonatomic, copy, nullable) void (^diagnosticInputObserver)(CFTimeInterval queued, NSError * _Nullable error);
+/// Thread-safe snapshot for receivers. Main-thread retirement advances the
+/// epoch so a delayed handoff cannot present or capture an obsolete frame.
+@property(atomic, readonly) NSUInteger displayEpoch;
 @property(nonatomic) BOOL displaySleeping;
 /// PVG display power is independent of the emulator's system run state.
 @property(nonatomic) BOOL guestDisplaySleeping;
@@ -47,7 +52,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Lion (10.7) and newer default to Natural Scrolling inside the guest OS;
 /// Tiger/Leopard/Snow Leopard and Windows do not apply Natural Scrolling in the guest.
 @property(nonatomic) BOOL guestHasNaturalScrolling;
+- (void)captureInput;
 - (void)releaseInputCapture;
+- (void)refreshNativeCursor;
 - (void)capturePNG:(void (^)(NSData *_Nullable png))completion;
 - (void)releasePressedKeys;
 /// After disconnecting the producer, retire shared frame storage. Submitted
@@ -73,6 +80,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Target refresh rate (0 = automatic host display rate). When >60 on a
 /// ProMotion panel, boosts frame rate during active frame bursts.
 @property(nonatomic) NSUInteger targetRefreshRateHz;
+/// When YES, currentHostRefreshHz tracks the active NSScreen refresh rate
+/// without capping to an earlier targetRefreshRateHz.
+@property(nonatomic) BOOL autoRefreshRate;
+/// Count of actual NSCursor -set calls performed by this view (diagnostic/testing).
+@property(nonatomic, readonly) NSUInteger cursorSetCount;
 /// Lightweight recent FPS/frame-time snapshot for interactive UI displays.
 - (NSDictionary *)livePerformanceSnapshot;
 /// Explicit developer-only measurement; GPU fingerprints, not full-image CPU

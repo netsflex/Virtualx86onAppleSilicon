@@ -37,8 +37,8 @@ typedef struct {
     uint64_t abi_hash;        // translator_abi_hash
     uint32_t index_buckets;   // power of 2
     uint32_t entry_count;        // total blocks persisted
-    uint32_t t2_entry_count;     // Tier-2 (incl. pinned & tier3) blocks (placed first in payload)
-    uint32_t pinned_entry_count; // AOT_PRIO_PINNED (incl. tier3) blocks (placed very first; 0 in older files)
+    uint32_t t2_entry_count;     // Tier-2 (incl. pinned) blocks (placed first in payload)
+    uint32_t pinned_entry_count; // AOT_PRIO_PINNED blocks (placed very first; 0 in older files)
     uint64_t index_offset;    // byte offset to AotIndexSlot[index_buckets]
     uint64_t payload_offset;  // byte offset to first AotDiskRecordHeader
     uint64_t file_bytes;      // exact file length
@@ -216,11 +216,12 @@ static uint32_t aot_compute_record_xxh32(const AotDiskRecordHeader *hdr,
     return (uint32_t)(h ^ (h >> 32));
 }
 
-uint64_t aot_compute_abi_hash(uint64_t build_stamp) {
+uint64_t aot_compute_abi_hash(uint64_t build_stamp, uint64_t process_modes) {
     const uint64_t sig[] = {
         AOT_FORMAT_VERSION,
         AOT_EMITTER_EPOCH,
         build_stamp,
+        process_modes,
         (uint64_t)sizeof(EngineCtx),
         (uint64_t)sizeof(PcMap),
         (uint64_t)sizeof(AotReloc),
@@ -352,7 +353,6 @@ struct AotCache {
     uint32_t disk_entry_count;
     uint32_t disk_t2_count;
     uint32_t disk_pinned_count;
-    uint32_t disk_t3_count;
     uint64_t disk_payload_off;
 
     pthread_mutex_t lock;
@@ -360,13 +360,10 @@ struct AotCache {
     size_t          staged_bytes;
     size_t          staged_t2_bytes;
     size_t          staged_pinned_bytes;
-    size_t          staged_t3_bytes;
     AotStageTable  *stage_cur;
     uint32_t        stage_count;
     uint32_t        stage_t2_count;
     uint32_t        stage_pinned_count;
-    uint32_t        stage_t3_count;
-    bool            stage_has_override;
     uint32_t        dirty_since_save;
     uint64_t        save_seq;
 
@@ -516,17 +513,17 @@ static bool aot_stage_grow_locked(AotCache *c) {
     return true;
 }
 
-static AotStageSlot *aot_stage_find_slot_locked(AotCache *c, const AotKey *key, uint64_t kh) {
-    AotStageTable *st = c->stage_cur;
+static const AotDiskRecordHeader *aot_stage_find_locked(const AotCache *c, const AotKey *key, uint64_t kh) {
+    const AotStageTable *st = c->stage_cur;
     if (!st || st->buckets == 0)
         return NULL;
     uint32_t mask = st->buckets - 1U;
     for (uint32_t h = (uint32_t)kh & mask, n = 0; n < st->buckets; n++, h = (h + 1U) & mask) {
-        AotStageSlot *s = &st->slots[h];
+        const AotStageSlot *s = &st->slots[h];
         if (!s->rec)
             return NULL;
         if (s->key_hash == kh && aot_key_eq(&s->rec->key, key))
-            return s;
+            return s->rec;
     }
     return NULL;
 }
@@ -622,22 +619,6 @@ static void aot_try_mmap_disk(AotCache *c) {
         return;
     }
 
-    // Count leading AOT_PRIO_TIER3 records stored contiguously at payload_offset (100% v2 backward-compatible).
-    uint32_t t3_cnt = 0;
-    uint64_t walk_off = hdr->payload_offset;
-    while (t3_cnt < hdr->entry_count && walk_off + sizeof(AotDiskRecordHeader) <= (uint64_t)fsz) {
-        const AotDiskRecordHeader *rh = (const AotDiskRecordHeader *)(base + walk_off);
-        if (rh->code_words == 0 || rh->reloc_count > AOT_MAX_RELOCS_PER_BLOCK)
-            break;
-        size_t need = aot_record_disk_size(rh->code_words, rh->pcm_count, rh->reloc_count, rh->has_t2_meta);
-        if (walk_off + need > (uint64_t)fsz)
-            break;
-        if (rh->priority != AOT_PRIO_TIER3)
-            break;
-        t3_cnt++;
-        walk_off += need;
-    }
-
     c->disk_map = (uint8_t *)m;
     c->disk_size = fsz;
     c->disk_index = (const AotIndexSlot *)(base + hdr->index_offset);
@@ -645,12 +626,10 @@ static void aot_try_mmap_disk(AotCache *c) {
     c->disk_entry_count = hdr->entry_count;
     c->disk_t2_count = hdr->t2_entry_count;
     c->disk_pinned_count = hdr->pinned_entry_count;
-    c->disk_t3_count = t3_cnt;
     c->disk_payload_off = hdr->payload_offset;
     c->stats.loaded_from_disk = hdr->entry_count;
     c->stats.loaded_t2_from_disk = hdr->t2_entry_count;
     c->stats.loaded_pinned_from_disk = hdr->pinned_entry_count;
-    c->stats.loaded_t3_from_disk = t3_cnt;
 }
 
 AotCache *aot_open(const char *path, uint64_t abi_hash, uint64_t max_bytes) {
@@ -669,7 +648,12 @@ AotCache *aot_open(const char *path, uint64_t abi_hash, uint64_t max_bytes) {
     pthread_mutex_init(&c->lock, NULL);
     pthread_mutex_init(&c->save_lock, NULL);
     pthread_mutex_init(&c->frame_lock, NULL);
-    c->frame_cache = (AotFrameHashEntry *)calloc(AOT_FRAME_CACHE_SLOTS, sizeof(AotFrameHashEntry));
+    // The optional hot-SMC path can append beyond the last translated
+    // instruction without a host invalidation. Hash the actual page in
+    // that mode. The persistent code cache itself remains enabled.
+    const char *hot_smc = getenv("LC_HVDBT_HOT_SMC");
+    if (!hot_smc || strcmp(hot_smc, "1") != 0)
+        c->frame_cache = (AotFrameHashEntry *)calloc(AOT_FRAME_CACHE_SLOTS, sizeof(AotFrameHashEntry));
 #ifdef __APPLE__
     mach_timebase_info(&c->tb);
     if (!c->tb.denom) {
@@ -704,35 +688,6 @@ void aot_close(AotCache *c, bool save_dirty) {
             (void)aot_save(c);
     }
 
-    const char *env_t2_stats = getenv("LC_HVDBT_T2_STATS");
-    const char *env_aot_stats = getenv("LC_HVDBT_AOT_STATS");
-    if ((env_t2_stats && !strcmp(env_t2_stats, "1")) || (env_aot_stats && !strcmp(env_aot_stats, "1"))) {
-        AotStats st = aot_get_stats(c);
-        fprintf(stderr,
-                "[hvdbt-aot-summary] loaded=%llu loaded_t2=%llu loaded_pinned=%llu loaded_t3=%llu "
-                "lookups=%llu hits_t1=%llu hits_t2=%llu hits_t3=%llu misses=%llu "
-                "rec_t1=%llu rec_t2=%llu rec_pinned=%llu rec_t3=%llu "
-                "saved=%llu saved_t2=%llu saved_pinned=%llu saved_t3=%llu reloc_fail=%llu\n",
-                (unsigned long long)st.loaded_from_disk,
-                (unsigned long long)st.loaded_t2_from_disk,
-                (unsigned long long)st.loaded_pinned_from_disk,
-                (unsigned long long)st.loaded_t3_from_disk,
-                (unsigned long long)st.lookups,
-                (unsigned long long)st.hits_t1,
-                (unsigned long long)st.hits_t2,
-                (unsigned long long)st.hits_t3,
-                (unsigned long long)st.misses,
-                (unsigned long long)st.recorded_t1,
-                (unsigned long long)st.recorded_t2,
-                (unsigned long long)st.recorded_pinned,
-                (unsigned long long)st.recorded_t3,
-                (unsigned long long)st.saved_blocks_last,
-                (unsigned long long)st.saved_t2_last,
-                (unsigned long long)st.saved_pinned_last,
-                (unsigned long long)st.saved_t3_last,
-                (unsigned long long)st.reloc_failures);
-    }
-
     if (c->disk_map)
         munmap(c->disk_map, c->disk_size);
     AotArenaChunk *ch = c->arena_head;
@@ -762,6 +717,25 @@ static inline uint32_t aot_frame_slot(uint64_t frame_gpa) {
     return (uint32_t)((pfn * 0x9E3779B97F4A7C15ULL) >> (64 - 14)) & (AOT_FRAME_CACHE_SLOTS - 1U);
 }
 
+// Only a miss takes frame_lock. Hashing stays outside it, so an invalidation
+// must also advance the sequence of an empty or colliding slot.
+static bool aot_try_publish_frame_hash(AotCache *c, AotFrameHashEntry *e, uint64_t before,
+                                       uint64_t aligned, uint64_t h) {
+    pthread_mutex_lock(&c->frame_lock);
+    uint64_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if (s != before) {
+        pthread_mutex_unlock(&c->frame_lock);
+        return false;
+    }
+    __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&e->frame_gpa, aligned, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->page_hash, h, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&c->frame_lock);
+    return true;
+}
+
 uint64_t aot_hash_frame_cached(AotCache *c, uint64_t frame_gpa, const uint8_t page[4096]) {
     if (!c || !c->frame_cache)
         return aot_hash_page(page);
@@ -785,18 +759,24 @@ uint64_t aot_hash_frame_cached(AotCache *c, uint64_t frame_gpa, const uint8_t pa
             break;
     }
 
+    uint64_t before = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
     uint64_t h = aot_hash_page(page);
-
-    pthread_mutex_lock(&c->frame_lock);
-    uint64_t s = e->seq;
-    __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&e->frame_gpa, aligned, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->page_hash, h, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&c->frame_lock);
+    if (!aot_try_publish_frame_hash(c, e, before, aligned, h))
+        h = aot_hash_page(page); // Lost the race. Return a fresh hash without evicting a newer entry.
     __atomic_fetch_add(&c->stats.page_hash_cache_misses, 1ULL, __ATOMIC_RELAXED);
     return h;
+}
+
+// Called with frame_lock held. Never make the zero-filled, unused slot
+// look like a valid cache entry for physical frame zero.
+static void aot_invalidate_hash_slot(AotFrameHashEntry *e, uint64_t aligned, bool clear_all) {
+    uint64_t s = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
+    if (clear_all || s == 0 || __atomic_load_n(&e->frame_gpa, __ATOMIC_RELAXED) == aligned) {
+        __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&e->frame_gpa, ~0ULL, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
 }
 
 void aot_invalidate_frame_hash(AotCache *c, uint64_t frame_gpa) {
@@ -805,14 +785,7 @@ void aot_invalidate_frame_hash(AotCache *c, uint64_t frame_gpa) {
     uint64_t aligned = frame_gpa & ~0xFFFULL;
     uint32_t slot = aot_frame_slot(aligned);
     pthread_mutex_lock(&c->frame_lock);
-    AotFrameHashEntry *e = &c->frame_cache[slot];
-    if (e->frame_gpa == aligned) {
-        uint64_t s = e->seq;
-        __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        __atomic_store_n(&e->frame_gpa, ~0ULL, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
-    }
+    aot_invalidate_hash_slot(&c->frame_cache[slot], aligned, false);
     pthread_mutex_unlock(&c->frame_lock);
 }
 
@@ -820,16 +793,8 @@ void aot_clear_frame_hashes(AotCache *c) {
     if (!c || !c->frame_cache)
         return;
     pthread_mutex_lock(&c->frame_lock);
-    for (uint32_t i = 0; i < AOT_FRAME_CACHE_SLOTS; i++) {
-        AotFrameHashEntry *e = &c->frame_cache[i];
-        if (e->seq != 0) {
-            uint64_t s = e->seq;
-            __atomic_store_n(&e->seq, s + 1ULL, __ATOMIC_RELEASE);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            __atomic_store_n(&e->frame_gpa, ~0ULL, __ATOMIC_RELAXED);
-            __atomic_store_n(&e->seq, s + 2ULL, __ATOMIC_RELEASE);
-        }
-    }
+    for (uint32_t i = 0; i < AOT_FRAME_CACHE_SLOTS; i++)
+        aot_invalidate_hash_slot(&c->frame_cache[i], 0, true);
     pthread_mutex_unlock(&c->frame_lock);
 }
 
@@ -841,37 +806,15 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
     uint64_t kh = aot_hash_key(key);
     __atomic_fetch_add(&c->stats.lookups, 1ULL, __ATOMIC_RELAXED);
 
-    // If an in-session AOT_PRIO_TIER3 upgrade superseded a disk record, check staging table first.
-    if (__builtin_expect(__atomic_load_n(&c->stage_has_override, __ATOMIC_ACQUIRE), 0)) {
-        const AotDiskRecordHeader *staged_ov = aot_stage_find_lockfree(c, key, kh);
-        if (staged_ov) {
-            if (out_view)
-                aot_view_from_hdr(staged_ov, out_view);
-            if (staged_ov->priority == AOT_PRIO_TIER3) {
-                __atomic_fetch_add(&c->stats.hits_t3, 1ULL, __ATOMIC_RELAXED);
-                __atomic_fetch_add(&c->stats.hits_t2, 1ULL, __ATOMIC_RELAXED);
-            } else if (key->mode_bits & AOT_MODE_IS_T2) {
-                __atomic_fetch_add(&c->stats.hits_t2, 1ULL, __ATOMIC_RELAXED);
-            } else {
-                __atomic_fetch_add(&c->stats.hits_t1, 1ULL, __ATOMIC_RELAXED);
-            }
-            return true;
-        }
-    }
-
     // Lock-free fast path 1: immutable read-only mmap'd disk index.
     AotBlockView dv;
     if (aot_disk_find(c, key, kh, &dv)) {
         if (out_view)
             *out_view = dv;
-        if (dv.priority == AOT_PRIO_TIER3) {
-            __atomic_fetch_add(&c->stats.hits_t3, 1ULL, __ATOMIC_RELAXED);
+        if (key->mode_bits & AOT_MODE_IS_T2)
             __atomic_fetch_add(&c->stats.hits_t2, 1ULL, __ATOMIC_RELAXED);
-        } else if (key->mode_bits & AOT_MODE_IS_T2) {
-            __atomic_fetch_add(&c->stats.hits_t2, 1ULL, __ATOMIC_RELAXED);
-        } else {
+        else
             __atomic_fetch_add(&c->stats.hits_t1, 1ULL, __ATOMIC_RELAXED);
-        }
         return true;
     }
 
@@ -880,14 +823,10 @@ bool aot_lookup(AotCache *c, const AotKey *key, AotBlockView *out_view) {
     if (staged) {
         if (out_view)
             aot_view_from_hdr(staged, out_view);
-        if (staged->priority == AOT_PRIO_TIER3) {
-            __atomic_fetch_add(&c->stats.hits_t3, 1ULL, __ATOMIC_RELAXED);
+        if (key->mode_bits & AOT_MODE_IS_T2)
             __atomic_fetch_add(&c->stats.hits_t2, 1ULL, __ATOMIC_RELAXED);
-        } else if (key->mode_bits & AOT_MODE_IS_T2) {
-            __atomic_fetch_add(&c->stats.hits_t2, 1ULL, __ATOMIC_RELAXED);
-        } else {
+        else
             __atomic_fetch_add(&c->stats.hits_t1, 1ULL, __ATOMIC_RELAXED);
-        }
         return true;
     }
 
@@ -902,42 +841,26 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
         return false;
 
     uint64_t kh = aot_hash_key(&view->key);
-    bool is_t3 = (view->priority >= AOT_PRIO_TIER3);
-    bool is_pinned = !is_t3 && (view->priority >= AOT_PRIO_PINNED);
-    bool is_t2 = is_t3 || is_pinned || (view->priority >= AOT_PRIO_TIER2) || ((view->key.mode_bits & AOT_MODE_IS_T2) != 0);
-    uint32_t rec_prio = is_t3 ? AOT_PRIO_TIER3 : (is_pinned ? AOT_PRIO_PINNED : (is_t2 ? AOT_PRIO_TIER2 : AOT_PRIO_TIER1));
+    bool is_pinned = (view->priority >= AOT_PRIO_PINNED);
+    bool is_t2 = is_pinned || (view->priority >= AOT_PRIO_TIER2) || ((view->key.mode_bits & AOT_MODE_IS_T2) != 0);
+    uint32_t rec_prio = is_pinned ? AOT_PRIO_PINNED : (is_t2 ? AOT_PRIO_TIER2 : AOT_PRIO_TIER1);
     uint8_t has_t2m = view->has_t2_meta ? 1U : 0U;
     size_t rec_sz = aot_record_disk_size(view->code_words, view->pcm_count, view->reloc_count, has_t2m);
 
     pthread_mutex_lock(&c->lock);
 
-    // NEVER let a lower-priority live block (TIER1/TIER2/PINNED) overwrite an existing AOT_PRIO_TIER3 block!
-    // Conversely, allow an AOT_PRIO_TIER3 record to upgrade an existing lower-priority record with the same AotKey.
-    AotStageSlot *existing_slot = aot_stage_find_slot_locked(c, &view->key, kh);
-    if (existing_slot != NULL) {
-        if (!is_t3 || existing_slot->rec->priority >= AOT_PRIO_TIER3) {
-            c->stats.recorded_dups++;
-            pthread_mutex_unlock(&c->lock);
-            return true;
-        }
+    if (aot_stage_find_locked(c, &view->key, kh) != NULL) {
+        c->stats.recorded_dups++;
+        pthread_mutex_unlock(&c->lock);
+        return true;
     }
-    bool overrides_disk = false;
-    AotBlockView disk_v;
-    if (existing_slot == NULL && aot_disk_find(c, &view->key, kh, &disk_v)) {
-        if (!is_t3 || disk_v.priority >= AOT_PRIO_TIER3) {
-            c->stats.recorded_dups++;
-            pthread_mutex_unlock(&c->lock);
-            return true;
-        }
-        overrides_disk = true;
+    if (aot_disk_find(c, &view->key, kh, NULL)) {
+        c->stats.recorded_dups++;
+        pthread_mutex_unlock(&c->lock);
+        return true;
     }
 
-    if (is_t3) {
-        if (c->staged_t3_bytes + rec_sz > c->max_bytes) {
-            pthread_mutex_unlock(&c->lock);
-            return false;
-        }
-    } else if (is_pinned) {
+    if (is_pinned) {
         if (c->staged_pinned_bytes + rec_sz > c->max_bytes) {
             pthread_mutex_unlock(&c->lock);
             return false;
@@ -954,8 +877,7 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
         }
     }
 
-    if (existing_slot == NULL &&
-        (!c->stage_cur || (uint64_t)(c->stage_count + 1U) * 10ULL >= (uint64_t)c->stage_cur->buckets * 7ULL)) {
+    if (!c->stage_cur || (uint64_t)(c->stage_count + 1U) * 10ULL >= (uint64_t)c->stage_cur->buckets * 7ULL) {
         if (!aot_stage_grow_locked(c)) {
             pthread_mutex_unlock(&c->lock);
             return false;
@@ -1000,29 +922,6 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
     hdr->rec_xxh32 = aot_compute_record_xxh32(hdr, view->code, view->pcm, view->relocs,
                                               has_t2m ? &view->t2_meta : NULL);
 
-    if (existing_slot != NULL) {
-        // Atomically upgrade existing lower-priority staged slot to AOT_PRIO_TIER3.
-        uint32_t old_prio = existing_slot->rec->priority;
-        __atomic_store_n(&existing_slot->rec, hdr, __ATOMIC_RELEASE);
-        c->staged_bytes += rec_sz;
-        c->stage_t3_count++;
-        c->staged_t3_bytes += rec_sz;
-        c->stats.recorded_t3++;
-        if (old_prio < AOT_PRIO_PINNED) {
-            c->stage_pinned_count++;
-            c->staged_pinned_bytes += rec_sz;
-            c->stats.recorded_pinned++;
-        }
-        if (old_prio < AOT_PRIO_TIER2) {
-            c->stage_t2_count++;
-            c->staged_t2_bytes += rec_sz;
-            c->stats.recorded_t2++;
-        }
-        c->dirty_since_save++;
-        pthread_mutex_unlock(&c->lock);
-        return true;
-    }
-
     AotStageTable *st = c->stage_cur;
     uint32_t mask = st->buckets - 1U;
     uint32_t h = (uint32_t)kh & mask;
@@ -1031,22 +930,10 @@ bool aot_record(AotCache *c, const AotBlockView *view) {
     // Publish key_hash before releasing rec so lock-free readers observe fully initialized record & key_hash.
     st->slots[h].key_hash = kh;
     __atomic_store_n(&st->slots[h].rec, hdr, __ATOMIC_RELEASE);
-    if (overrides_disk)
-        __atomic_store_n(&c->stage_has_override, true, __ATOMIC_RELEASE);
 
     __atomic_store_n(&c->stage_count, c->stage_count + 1U, __ATOMIC_RELEASE);
     c->staged_bytes += rec_sz;
-    if (is_t3) {
-        c->stage_t3_count++;
-        c->staged_t3_bytes += rec_sz;
-        c->stage_pinned_count++;
-        c->staged_pinned_bytes += rec_sz;
-        c->stage_t2_count++;
-        c->staged_t2_bytes += rec_sz;
-        c->stats.recorded_t3++;
-        c->stats.recorded_pinned++;
-        c->stats.recorded_t2++;
-    } else if (is_pinned) {
+    if (is_pinned) {
         c->stage_pinned_count++;
         c->staged_pinned_bytes += rec_sz;
         c->stage_t2_count++;
@@ -1349,17 +1236,14 @@ bool aot_save(AotCache *c) {
 
     pthread_mutex_lock(&c->lock);
     uint32_t cap = c->stage_count + c->disk_entry_count + 16U;
-    AotEmitItem *t3_items = (AotEmitItem *)malloc((size_t)cap * sizeof(AotEmitItem));
     AotEmitItem *pin_items = (AotEmitItem *)malloc((size_t)cap * sizeof(AotEmitItem));
     AotEmitItem *t2_items = (AotEmitItem *)malloc((size_t)cap * sizeof(AotEmitItem));
     AotEmitItem *t1_items = (AotEmitItem *)malloc((size_t)cap * sizeof(AotEmitItem));
-    uint32_t t3_n = 0, pin_n = 0, t2_n = 0, t1_n = 0;
+    uint32_t pin_n = 0, t2_n = 0, t1_n = 0;
     uint64_t seq = ++c->save_seq;
     uint32_t dirty_snapshot = c->dirty_since_save;
-    bool has_override = __atomic_load_n(&c->stage_has_override, __ATOMIC_ACQUIRE);
 
-    if (!t3_items || !pin_items || !t2_items || !t1_items) {
-        free(t3_items);
+    if (!pin_items || !t2_items || !t1_items) {
         free(pin_items);
         free(t2_items);
         free(t1_items);
@@ -1378,9 +1262,7 @@ bool aot_save(AotCache *c) {
                 continue;
             size_t rsz = aot_record_disk_size(hdr->code_words, hdr->pcm_count, hdr->reloc_count, hdr->has_t2_meta);
             AotEmitItem it = { (const uint8_t *)hdr, rsz, st->slots[i].key_hash, hdr->priority };
-            if (hdr->priority >= AOT_PRIO_TIER3)
-                t3_items[t3_n++] = it;
-            else if (hdr->priority >= AOT_PRIO_PINNED)
+            if (hdr->priority >= AOT_PRIO_PINNED)
                 pin_items[pin_n++] = it;
             else if (hdr->priority >= AOT_PRIO_TIER2)
                 t2_items[t2_n++] = it;
@@ -1391,7 +1273,7 @@ bool aot_save(AotCache *c) {
     pthread_mutex_unlock(&c->lock);
 
     // 2. Collect surviving entries from immutable mmap'd disk file WITHOUT holding c->lock!
-    // Skip any disk key that was upgraded in-session by an AOT_PRIO_TIER3 staged record.
+    // Note: aot_record() already skips keys present in disk_map, so staged and disk keys are disjoint.
     if (c->disk_map && c->disk_index) {
         for (uint32_t i = 0; i < c->disk_buckets; i++) {
             uint64_t off = c->disk_index[i].rec_off;
@@ -1401,13 +1283,9 @@ bool aot_save(AotCache *c) {
             if (!aot_unpack_record(c->disk_map, c->disk_size, off, false, &dv))
                 continue;
             uint64_t kh = c->disk_index[i].key_hash;
-            if (has_override && aot_stage_find_lockfree(c, &dv.key, kh) != NULL)
-                continue;
             size_t rsz = aot_record_disk_size(dv.code_words, dv.pcm_count, dv.reloc_count, dv.has_t2_meta ? 1U : 0U);
             AotEmitItem it = { c->disk_map + off, rsz, kh, dv.priority };
-            if (dv.priority >= AOT_PRIO_TIER3)
-                t3_items[t3_n++] = it;
-            else if (dv.priority >= AOT_PRIO_PINNED)
+            if (dv.priority >= AOT_PRIO_PINNED)
                 pin_items[pin_n++] = it;
             else if (dv.priority >= AOT_PRIO_TIER2)
                 t2_items[t2_n++] = it;
@@ -1416,21 +1294,13 @@ bool aot_save(AotCache *c) {
         }
     }
 
-    // Strict persistence order: AOT_PRIO_TIER3 (4) > AOT_PRIO_PINNED (3) > AOT_PRIO_TIER2 (2) > AOT_PRIO_TIER1 (1).
-    // Tier-3 blocks are placed contiguously FIRST right at payload_offset and NEVER evicted ahead of PINNED/TIER2/TIER1.
-    uint32_t keep_t3 = 0, keep_pin = 0, keep_t2 = 0, keep_t1 = 0;
+    // Strict persistence order: AOT_PRIO_PINNED > AOT_PRIO_TIER2 > AOT_PRIO_TIER1.
+    // Pinned blocks are NEVER evicted under max_bytes ahead of TIER2 or TIER1 blocks.
+    uint32_t keep_pin = 0, keep_t2 = 0, keep_t1 = 0;
     size_t payload_bytes = 0;
     size_t min_overhead = sizeof(AotFileHeader) + 64U * sizeof(AotIndexSlot);
     size_t max_payload = (c->max_bytes > min_overhead) ? (size_t)(c->max_bytes - min_overhead) : 0U;
 
-    for (uint32_t i = 0; i < t3_n; i++) {
-        if (payload_bytes + t3_items[i].raw_size > max_payload)
-            continue;
-        if (keep_t3 != i)
-            t3_items[keep_t3] = t3_items[i];
-        payload_bytes += t3_items[keep_t3].raw_size;
-        keep_t3++;
-    }
     for (uint32_t i = 0; i < pin_n; i++) {
         if (payload_bytes + pin_items[i].raw_size > max_payload)
             continue;
@@ -1452,35 +1322,28 @@ bool aot_save(AotCache *c) {
         keep_t1++;
     }
 
-    uint32_t total_keep = keep_t3 + keep_pin + keep_t2 + keep_t1;
+    uint32_t total_keep = keep_pin + keep_t2 + keep_t1;
     uint32_t buckets = aot_next_pow2(total_keep * 2U + 16U);
     size_t idx_bytes = (size_t)buckets * sizeof(AotIndexSlot);
 
     while (keep_t1 > 0 && sizeof(AotFileHeader) + idx_bytes + payload_bytes > c->max_bytes) {
         keep_t1--;
         payload_bytes -= t1_items[keep_t1].raw_size;
-        total_keep = keep_t3 + keep_pin + keep_t2 + keep_t1;
+        total_keep = keep_pin + keep_t2 + keep_t1;
         buckets = aot_next_pow2(total_keep * 2U + 16U);
         idx_bytes = (size_t)buckets * sizeof(AotIndexSlot);
     }
     while (keep_t2 > 0 && sizeof(AotFileHeader) + idx_bytes + payload_bytes > c->max_bytes) {
         keep_t2--;
         payload_bytes -= t2_items[keep_t2].raw_size;
-        total_keep = keep_t3 + keep_pin + keep_t2 + keep_t1;
+        total_keep = keep_pin + keep_t2 + keep_t1;
         buckets = aot_next_pow2(total_keep * 2U + 16U);
         idx_bytes = (size_t)buckets * sizeof(AotIndexSlot);
     }
     while (keep_pin > 0 && sizeof(AotFileHeader) + idx_bytes + payload_bytes > c->max_bytes) {
         keep_pin--;
         payload_bytes -= pin_items[keep_pin].raw_size;
-        total_keep = keep_t3 + keep_pin + keep_t2 + keep_t1;
-        buckets = aot_next_pow2(total_keep * 2U + 16U);
-        idx_bytes = (size_t)buckets * sizeof(AotIndexSlot);
-    }
-    while (keep_t3 > 0 && sizeof(AotFileHeader) + idx_bytes + payload_bytes > c->max_bytes) {
-        keep_t3--;
-        payload_bytes -= t3_items[keep_t3].raw_size;
-        total_keep = keep_t3 + keep_pin + keep_t2 + keep_t1;
+        total_keep = keep_pin + keep_t2 + keep_t1;
         buckets = aot_next_pow2(total_keep * 2U + 16U);
         idx_bytes = (size_t)buckets * sizeof(AotIndexSlot);
     }
@@ -1488,7 +1351,6 @@ bool aot_save(AotCache *c) {
     size_t total_file_bytes = sizeof(AotFileHeader) + idx_bytes + payload_bytes;
     uint8_t *out_buf = (uint8_t *)calloc(1, total_file_bytes);
     if (!out_buf) {
-        free(t3_items);
         free(pin_items);
         free(t2_items);
         free(t1_items);
@@ -1506,8 +1368,8 @@ bool aot_save(AotCache *c) {
     fh->abi_hash = c->abi_hash;
     fh->index_buckets = buckets;
     fh->entry_count = total_keep;
-    fh->t2_entry_count = keep_t3 + keep_pin + keep_t2;
-    fh->pinned_entry_count = keep_t3 + keep_pin;
+    fh->t2_entry_count = keep_pin + keep_t2;
+    fh->pinned_entry_count = keep_pin;
     fh->index_offset = sizeof(AotFileHeader);
     fh->payload_offset = sizeof(AotFileHeader) + idx_bytes;
     fh->file_bytes = (uint64_t)total_file_bytes;
@@ -1516,15 +1378,6 @@ bool aot_save(AotCache *c) {
     uint32_t mask = buckets - 1U;
     uint64_t cur_off = fh->payload_offset;
 
-    for (uint32_t i = 0; i < keep_t3; i++) {
-        memcpy(out_buf + cur_off, t3_items[i].raw, t3_items[i].raw_size);
-        uint32_t h = (uint32_t)t3_items[i].key_hash & mask;
-        while (idx_tbl[h].rec_off != 0)
-            h = (h + 1U) & mask;
-        idx_tbl[h].key_hash = t3_items[i].key_hash;
-        idx_tbl[h].rec_off = cur_off;
-        cur_off += t3_items[i].raw_size;
-    }
     for (uint32_t i = 0; i < keep_pin; i++) {
         memcpy(out_buf + cur_off, pin_items[i].raw, pin_items[i].raw_size);
         uint32_t h = (uint32_t)pin_items[i].key_hash & mask;
@@ -1557,7 +1410,6 @@ bool aot_save(AotCache *c) {
                                   total_file_bytes - fh->header_bytes,
                                   AOT_XXH_FILE_SEED);
 
-    free(t3_items);
     free(pin_items);
     free(t2_items);
     free(t1_items);
@@ -1586,9 +1438,8 @@ bool aot_save(AotCache *c) {
     if (ok) {
         c->stats.saves_ok++;
         c->stats.saved_blocks_last = total_keep;
-        c->stats.saved_t2_last = keep_t3 + keep_pin + keep_t2;
-        c->stats.saved_pinned_last = keep_t3 + keep_pin;
-        c->stats.saved_t3_last = keep_t3;
+        c->stats.saved_t2_last = keep_pin + keep_t2;
+        c->stats.saved_pinned_last = keep_pin;
         c->stats.saved_bytes_last = total_file_bytes;
         if (c->dirty_since_save >= dirty_snapshot)
             c->dirty_since_save -= dirty_snapshot;
@@ -1670,7 +1521,6 @@ AotStats aot_get_stats(const AotCache *c) {
     s.lookups = __atomic_load_n(&c->stats.lookups, __ATOMIC_RELAXED);
     s.hits_t1 = __atomic_load_n(&c->stats.hits_t1, __ATOMIC_RELAXED);
     s.hits_t2 = __atomic_load_n(&c->stats.hits_t2, __ATOMIC_RELAXED);
-    s.hits_t3 = __atomic_load_n(&c->stats.hits_t3, __ATOMIC_RELAXED);
     s.misses = __atomic_load_n(&c->stats.misses, __ATOMIC_RELAXED);
     s.reloc_failures = __atomic_load_n(&c->stats.reloc_failures, __ATOMIC_RELAXED);
     s.eager_cc_links = __atomic_load_n(&c->stats.eager_cc_links, __ATOMIC_RELAXED);

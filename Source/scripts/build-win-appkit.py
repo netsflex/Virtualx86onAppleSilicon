@@ -320,42 +320,6 @@ def bundle_aero_runtime(aero_src, dest_aero, *, allow_missing=False):
     return relocated_libs
 
 
-def bundle_tier3_runtime(source, dest_tier3):
-    """Build Tier3LLVM helpers (if present) and copy scripts + binaries into Runtime/tier3/."""
-    tier3_src = source / 'HybridHypervisor/Tier3LLVM'
-    if not tier3_src.is_dir():
-        print(f'Warning: Tier3LLVM directory not found, skipping Tier-3 bundle: {tier3_src}', flush=True)
-        return []
-    build_out = source / 'HybridHypervisor/.build/tier3'
-    if (tier3_src / 'Makefile').is_file():
-        try:
-            run(['/usr/bin/make', '-C', str(tier3_src)])
-        except Exception as exc:
-            print(f'Warning: Tier3LLVM build skipped/failed ({exc}); bundling available scripts only', flush=True)
-
-    dest_tier3.mkdir(parents=True, exist_ok=True)
-    bundled_bins = []
-    for script_name in ('hvdbt-tier3-opt', 't3_compile.py'):
-        src_file = tier3_src / script_name
-        if src_file.is_file():
-            dst_file = dest_tier3 / script_name
-            shutil.copyfile(src_file, dst_file)
-            dst_file.chmod(0o755)
-    for bin_name in ('t3_lift', 't3_aot_inject'):
-        src_bin = build_out / bin_name
-        if src_bin.is_file():
-            dst_bin = dest_tier3 / bin_name
-            shutil.copyfile(src_bin, dst_bin)
-            dst_bin.chmod(0o755)
-            strip_dev_rpaths(dst_bin)
-            for attr in ('com.apple.FinderInfo', 'com.apple.ResourceFork'):
-                if subprocess.run(['/usr/bin/xattr', '-p', attr, str(dst_bin)],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                    run(['/usr/bin/xattr', '-d', attr, str(dst_bin)])
-            bundled_bins.append(dst_bin)
-    print(f'Bundled Tier-3 LLVM runtime into {dest_tier3} ({len(bundled_bins)} native tools)', flush=True)
-    return bundled_bins
-
 
 def build_hybrid_engine(source, engine_output, skip=False):
     package = engine_output / 'Package'
@@ -372,7 +336,7 @@ def build_hybrid_engine(source, engine_output, skip=False):
 def configure_and_build_qemu(qemu_src, qemu_build, engine_package, jobs, *, reconfigure=False, skip=False):
     q_bin = qemu_build / 'qemu-system-x86_64'
     q_img = qemu_build / 'qemu-img'
-    if skip and q_bin.is_file() and q_img.is_file():
+    if skip and q_bin.is_file() and q_img.is_file() and (qemu_build / 'qemu-nbd').is_file():
         print(f'Reusing QEMU binaries at {qemu_build}', flush=True)
         return q_bin, q_img
 
@@ -429,7 +393,7 @@ def configure_and_build_qemu(qemu_src, qemu_build, engine_package, jobs, *, reco
         ]
         run(cmd, cwd=qemu_build, env=env)
 
-    run(['ninja', '-C', str(qemu_build), '-j', str(jobs), 'qemu-system-x86_64', 'qemu-img'], env=env)
+    run(['ninja', '-C', str(qemu_build), '-j', str(jobs), 'qemu-system-x86_64', 'qemu-img', 'qemu-nbd'], env=env)
 
     forbidden = ('AppKit.framework', 'Cocoa.framework', 'OpenGL.framework',
                  'ApplicationServices.framework', 'CoreGraphics.framework', 'libSDL2')
@@ -531,6 +495,7 @@ def stage_and_sign_bundle(
     qemu_src,
     q_bin,
     q_img,
+    deploy,
     ovmf_code,
     aero_src,
     entitlements,
@@ -555,7 +520,7 @@ def stage_and_sign_bundle(
         relocated = copy_with_closure_and_relocate(
             runtime / 'bin',
             runtime / 'lib',
-            [q_bin, q_img],
+            [q_bin, q_img, q_img.with_name('qemu-nbd'), deploy / 'vim-deploy'],
             strip_rpaths=True,
         )
 
@@ -564,6 +529,9 @@ def stage_and_sign_bundle(
         fw_dir = runtime / 'Firmware'
         fw_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ovmf_code, fw_dir / 'OVMF_CODE.fd')
+        for name in ('OVMF_IA32_CODE.fd', 'OVMF_IA32_VARS.fd'):
+            shutil.copyfile(deploy / name, fw_dir / name)
+        shutil.copytree(deploy / 'licenses', runtime / 'DeploymentLicenses')
 
         # 3. Bundle aero-runtime (DXVK / MoltenVK / ICD JSON).
         aero_dylibs = bundle_aero_runtime(
@@ -579,8 +547,6 @@ def stage_and_sign_bundle(
             shutil.copyfile(xp_tools_iso, guest_tools_dir / 'VMware-Tools-XP-winPreVista.iso')
             print(f'Bundled Windows XP VMware Tools ISO: {xp_tools_iso}', flush=True)
 
-        # 3c. Bundle Tier-3 LLVM AOT optimizer tools into Runtime/tier3/.
-        tier3_bins = bundle_tier3_runtime(source, runtime / 'tier3')
 
         # 4. Stamp deterministic git version and optional VIMAutoOpenMachine into Info.plist.
         info_path = staged / 'Contents/Info.plist'
@@ -594,12 +560,13 @@ def stage_and_sign_bundle(
         info_path.write_bytes(plistlib.dumps(info, sort_keys=False, fmt=fmt))
 
         # 5. Bottom-up codesigning with Hypervisor entitlement on qemu-system-x86_64 and app bundle.
-        for item in sorted(relocated + aero_dylibs + tier3_bins):
+        for item in sorted(relocated + aero_dylibs):
             if item.parent == runtime / 'bin':
                 continue
             run(['/usr/bin/codesign', '--force', '--sign', identity, str(item)])
 
-        run(['/usr/bin/codesign', '--force', '--sign', identity, str(runtime / 'bin/qemu-img')])
+        for tool in ('qemu-img', 'qemu-nbd', 'vim-deploy'):
+            run(['/usr/bin/codesign', '--force', '--sign', identity, str(runtime / 'bin' / tool)])
         run([
             '/usr/bin/codesign', '--force', '--sign', identity,
             '--entitlements', str(entitlements),
@@ -627,6 +594,7 @@ def main():
     parser.add_argument('--build-root', type=Path, default=source / 'Build')
     parser.add_argument('--engine-output', type=Path, default=None)
     parser.add_argument('--qemu-build', type=Path, default=None)
+    parser.add_argument('--deploy-build', type=Path, default=None)
     parser.add_argument('--derived-data', type=Path, default=None)
     parser.add_argument('--output', type=Path, default=source / 'Build/WinAppKit/ChimeraVM.app')
     parser.add_argument('--jobs', type=int, default=min(os.cpu_count() or 8, 8))
@@ -663,6 +631,8 @@ def main():
         qemu_src, qemu_build, engine_package, args.jobs,
         reconfigure=args.reconfigure, skip=args.skip_qemu,
     )
+    deploy = (args.deploy_build or (build_root / 'ntdeploy')).resolve()
+    run(['/bin/bash', str(source / 'tools/ntdeploy/build.sh'), str(deploy)])
     built_app = build_release_app(
         source, derived_data,
         marketing_version=marketing_version, build_version=build_version,
@@ -675,6 +645,7 @@ def main():
         qemu_src=qemu_src,
         q_bin=q_bin,
         q_img=q_img,
+        deploy=deploy,
         ovmf_code=ovmf_code,
         aero_src=aero_src,
         entitlements=entitlements,

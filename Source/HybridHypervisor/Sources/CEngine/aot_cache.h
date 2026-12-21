@@ -22,7 +22,7 @@ extern "C" {
 
 #define AOT_MAGIC_STR "HVDBTAOT"
 #define AOT_FORMAT_VERSION 2U
-#define AOT_EMITTER_EPOCH 19U
+#define AOT_EMITTER_EPOCH 38U
 #define AOT_MAX_RELOCS_PER_BLOCK 512U
 #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
 #define AOT_NO_PATCH_WORD 0xFFFFU
@@ -48,7 +48,7 @@ typedef struct {
 #define AOT_MODE_NATIVE_DAG      (1U << 9)   // native_dag
 #define AOT_MODE_NATIVE_L1       (1U << 10)  // native_l1
 #define AOT_MODE_OPT_PEEP        (1U << 11)  // tr_opt_peep
-#define AOT_MODE_OPT_YMM_CACHE   (1U << 12)  // tr_opt_ymm_cache
+#define AOT_MODE_AVX             (1U << 12)  // CR4.OSXSAVE and XCR0.SSE+YMM
 #define AOT_MODE_T2_ENABLED      (1U << 13)  // t2_enabled() (Tier-1 breaks at backedges & emits OSR anchor)
 #define AOT_MODE_KEEP_KPTI       (1U << 14)  // cfg.keep_kernel_tables
 #define AOT_MODE_NO_BULK_REP     (1U << 15)  // cfg.no_bulk_rep
@@ -85,13 +85,13 @@ typedef struct {
 #define AOT_FLAG_T2_NO_IC        (1U << 12)  // LC_HVDBT_T2_NO_IC=1
 #define AOT_FLAG_T2_MULTIPAGE    (1U << 13)  // Multi-page Tier-2 record (combined multi-page content/layout hash)
 #define AOT_FLAG_T2_PRIO_MAX     (1U << 14)  // Max-Aggression Tier-2 block compiled for a priority page (tier=2)
+#define AOT_FLAG_FP_TRAP         (1U << 15)  // TR_WALK_FP_TRAP ((CR0 & 0xC) != 0: TS=1 or EM=1 trapping view)
 
-// Record persistence priority (higher persisted first; TIER3 > PINNED > TIER2 > TIER1).
+// Record persistence priority (higher persisted first; PINNED never evicted ahead of TIER2/TIER1).
 typedef enum {
     AOT_PRIO_TIER1  = 1,
     AOT_PRIO_TIER2  = 2,
     AOT_PRIO_PINNED = 3,
-    AOT_PRIO_TIER3  = 4,
 } AotPriority;
 
 // Priority page hash sidecar binary format (LC_HVDBT_PRIORITY_PAGES).
@@ -128,7 +128,7 @@ typedef enum {
     AOT_RELOC_STUB_BRANCH = 5,
     // Optional eager cross-block link hint at load time.
     AOT_RELOC_CC_BRANCH = 6,
-    // Tier-2 Round 2 alias-guard bailout site: patched by tr_t2_publish() to B (t1_patch + 1).
+    // Tier-2 head bailout site: patched by tr_t2_publish_mp() to B (t1_patch + 1).
     AOT_RELOC_T2_BAILOUT = 7,
     // Monomorphic inline PIC slot binding: word_off = ADD+LDR pair, aux2 = Lpic_init meta[2] word_off.
     AOT_RELOC_PIC_SLOT = 8,
@@ -190,7 +190,7 @@ typedef struct {
     uint16_t t2_head_off;       // head_rip - entry_rip (when t2_patch_word_off != AOT_NO_PATCH_WORD)
     uint16_t t2_min_off;        // loop snapshot min_off inside page
     uint16_t t2_span_bytes;     // loop snapshot span_bytes
-    uint32_t priority;          // AOT_PRIO_TIER1, AOT_PRIO_TIER2, AOT_PRIO_PINNED, or AOT_PRIO_TIER3
+    uint32_t priority;          // AOT_PRIO_TIER1, AOT_PRIO_TIER2, or AOT_PRIO_PINNED
     bool     has_t2_meta;       // true when t2_meta carries Tier-2 Round 2 T2TrapMeta
     T2TrapMeta t2_meta;         // Tier-2 trap reconstruction metadata (64B)
 } AotBlockView;
@@ -199,27 +199,23 @@ typedef struct {
 typedef struct {
     uint64_t enabled;
     uint64_t loaded_from_disk;      // total blocks in mmap'd file on open
-    uint64_t loaded_t2_from_disk;   // Tier-2 (incl. pinned & tier3) blocks in mmap'd file on open
-    uint64_t loaded_pinned_from_disk; // AOT_PRIO_PINNED (incl. tier3) blocks in mmap'd file on open
-    uint64_t loaded_t3_from_disk;   // AOT_PRIO_TIER3 blocks in mmap'd file on open
+    uint64_t loaded_t2_from_disk;   // Tier-2 (incl. pinned) blocks in mmap'd file on open
+    uint64_t loaded_pinned_from_disk; // AOT_PRIO_PINNED blocks in mmap'd file on open
     uint64_t lookups;
     uint64_t hits_t1;
     uint64_t hits_t2;
-    uint64_t hits_t3;
     uint64_t misses;
     uint64_t reloc_failures;
     uint64_t eager_cc_links;        // AOT_RELOC_CC_BRANCH hits patched directly at load time
     uint64_t recorded_t1;
     uint64_t recorded_t2;
     uint64_t recorded_pinned;
-    uint64_t recorded_t3;
     uint64_t recorded_dups;
     uint64_t saves_ok;
     uint64_t saves_failed;
     uint64_t saved_blocks_last;
     uint64_t saved_t2_last;
     uint64_t saved_pinned_last;
-    uint64_t saved_t3_last;
     uint64_t saved_bytes_last;
     uint64_t corrupt_files_ignored;
     uint64_t abi_mismatches_ignored;
@@ -249,10 +245,22 @@ typedef struct {
 
 typedef struct AotCache AotCache;
 
+// Process-wide emitter switches have their own ABI field. Keep the
+// per-block mode/flags for changes that can occur while the VM runs.
+#define AOT_PROCESS_NO_YMM_CACHE  (1ULL << 0)
+#define AOT_PROCESS_X87_FAST      (1ULL << 1)
+#define AOT_PROCESS_NO_X87_RES    (1ULL << 2)
+#define AOT_PROCESS_NO_X87_FOLD   (1ULL << 3)
+#define AOT_PROCESS_T2_NO_BORROW64 (1ULL << 4)
+#define AOT_PROCESS_T2_NO_IV_FOLD (1ULL << 5)
+#define AOT_PROCESS_T2_NO_LDP     (1ULL << 6)
+#define AOT_PROCESS_T2_NO_LICM    (1ULL << 7)
+#define AOT_PROCESS_T2_NO_SCHED   (1ULL << 8)
+
 // ---- Fast XXHash64 & Translator ABI Fingerprint ----
 uint64_t aot_xxh64(const void *data, size_t len, uint64_t seed);
 uint64_t aot_hash_page(const void *page4096);
-uint64_t aot_compute_abi_hash(uint64_t build_stamp);
+uint64_t aot_compute_abi_hash(uint64_t build_stamp, uint64_t process_modes);
 
 // ---- Lock-Free Read-Only Priority Page Hash Registry ----
 extern bool aot_prio_active_flag;

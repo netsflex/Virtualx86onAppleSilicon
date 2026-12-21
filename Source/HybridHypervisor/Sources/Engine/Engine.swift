@@ -535,6 +535,7 @@ public final class Engine {
         ctx.pointee.hybrid = options.hybrid ? 1 : 0
         let environment = ProcessInfo.processInfo.environment
         ctx.pointee.profile_mmu_observations = latencyTracing || environment["LC_HVDBT_MMU_OBSERVATIONS"] == "1" ? 1 : 0
+        ctx.pointee.hybrid_xp_smp = environment["LC_HVDBT_XP_SMP"] == "1" ? 1 : 0
         ctx.pointee.profile_el1_ticks = tr_profile_enabled() ? 1 : 0
         ctx.pointee.keeper_inactive_guard = environment["LC_HVDBT_KEEPER_INACTIVE_GUARD"] == "1" ? 1 : 0
         ctx.pointee.profile_shift_helpers = environment["LC_HVDBT_PROFILE_SHIFT_HELPERS"] == "1" ? 1 : 0
@@ -871,6 +872,10 @@ public final class Engine {
             if (c.pointee.cr4 & (1 << 5)) != 0 { walkMode |= UInt32(TR_WALK_PAE) }
             if (c.pointee.cr4 & (1 << 4)) != 0 { walkMode |= UInt32(TR_WALK_PSE) }
             if (c.pointee.efer & (1 << 11)) != 0 { walkMode |= UInt32(TR_WALK_NXE) }
+            if (c.pointee.cr0 & 0xC) != 0 { walkMode |= UInt32(TR_WALK_FP_TRAP) }
+            if (c.pointee.cr4 & (1 << 18)) != 0 && (c.pointee.xcr0 & 6) == 6 {
+                walkMode |= UInt32(TR_WALK_AVX)
+            }
             tr_set_walk_mode(walkMode)
             let coldBefore = tally != nil ? tr_stats().blocks : 0
             var result = TrResult()

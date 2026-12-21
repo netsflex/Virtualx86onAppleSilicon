@@ -659,6 +659,48 @@ user64_main:
     vmovdqu %xmm14, 0x00030290
     vmovdqu %xmm15, 0x000302A0
 
+    /* TEST 3: Post-u_pos OP_LEA IV-folded unrolled loop (Win10 Windows.UI.Xaml.dll+0x1CCCDF pattern):
+     *   mov [rbx], r9; mov 8[rbx], r10; add rbx, 0x10; lea rcx, [r8 + rbx]; cmp rcx, rdx; jne
+     * Test both odd & even iteration counts (1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17) near unmapped page 0x92000
+     * so any +0x10/+0x30 overrun past rdx faults or corrupts the trailing canary! */
+    xorq %r13, %r13
+    leaq xaml_counts(%rip), %r12
+    movl $11, %ebp
+.Lxaml_outer:
+    movzbl (%r12), %eax       /* count in 1..17 */
+    shlq $4, %rax             /* count * 16 bytes */
+    movq $0x00092000, %rbx
+    subq %rax, %rbx           /* rbx_0 = 0x92000 - count*16 (ends right at unmapped 0x92000 boundary!) */
+    movq $0x00055000, %r8
+    leaq (%r8,%rbx), %rdx
+    addq %rax, %rdx           /* rdx = r8 + rbx_0 + count*16 = r8 + 0x92000 */
+    call xaml_post_iv_lea_fn
+    imulq $16777619, %r13, %r13
+    xorq %rbx, %r13
+    xorq %rcx, %r13
+    subq %rax, %rbx
+    xorq (%rbx), %r13
+    xorq -8(%rbx,%rax), %r13
+    incq %r12
+    decl %ebp
+    jnz .Lxaml_outer
+    movq %r13, 0x00030030
+
+    /* TEST 4: x64 Scaled-Index [base + idx*8 + 0/+4] & [+16/+24] LDP/STP fusion (7z Bt4 son[cur*2..+1]) */
+    movq $0x00056000, %rdi
+    xorl %edx, %edx
+.Lseed_bt4_64:
+    leal 0x2001(,%edx,8), %eax
+    movl %eax, (%rdi,%rdx,8)
+    xorl $0x3C3CC3C3, %eax
+    movl %eax, 4(%rdi,%rdx,8)
+    incl %edx
+    cmpl $64, %edx
+    jl .Lseed_bt4_64
+
+    call bt4_scaled_ldp64_fn
+    movq %rax, 0x00030038
+
     movl $0xCAFE72A0, %eax
     outl %eax, $0xF4
 1:  hlt
@@ -693,6 +735,42 @@ licm_pf_fn:
     vmovd %xmm2, %edx
     xorq %rdx, %rax
     ret
+
+.balign 16
+xaml_post_iv_lea_fn:
+    movabsq $0xA1B2C3D4E5F60718, %r9
+    movabsq $0x1122334455667788, %r10
+.balign 16
+.Lxaml_lea_loop:
+    movq %r9, (%rbx)
+    movq %r10, 8(%rbx)
+    addq $0x10, %rbx
+    leaq (%r8,%rbx), %rcx
+    cmpq %rdx, %rcx
+    jne .Lxaml_lea_loop
+    ret
+
+.balign 16
+bt4_scaled_ldp64_fn:
+    xorl %eax, %eax
+    xorl %edx, %edx
+.balign 16
+.Lbt4_64_loop:
+    movl (%rdi,%rdx,8), %r8d
+    movl 4(%rdi,%rdx,8), %r9d
+    addl $0x01020304, %r8d
+    xorl $0x05060708, %r9d
+    movl %r8d, (%rdi,%rdx,8)
+    movl %r9d, 4(%rdi,%rdx,8)
+    addq %r8, %rax
+    xorq %r9, %rax
+    incq %rdx
+    cmpq $64, %rdx
+    jl .Lbt4_64_loop
+    ret
+
+xaml_counts:
+    .byte 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17
 
 .balign 16
 xmm14_sent:
@@ -810,7 +888,7 @@ int main(int argc, char **argv) {
     w64(ram, 0x00021000u, 0x00022007ULL);
     w64(ram, 0x00022000u, 0x00023007ULL);
     for (uint32_t i = 0; i < 512; i++) {
-        if (i == 0x90u || i == 0x91u) continue; /* unmapped for #PF tests */
+        if (i == 0x90u || i == 0x91u || i == 0x92u) continue; /* unmapped for #PF & overrun guard tests */
         w64(ram, 0x00023000u + i * 8, ((uint64_t)i << 12) | 7ULL);
     }
 
@@ -845,7 +923,8 @@ int main(int argc, char **argv) {
            "pf1_cr2=%016llx pf1_rdi=%016llx pf1_rcx=%016llx pf1_rax=%016llx pf1_rip=%016llx "
            "licm_w=%016llx licm_f=%016llx pf2_cr2=%016llx pf2_rdi=%016llx "
            "pf2_r14=%016llx pf2_r15=%016llx pf2_x14=%016llx%016llx pf2_x15=%016llx%016llx "
-           "end_r14=%016llx end_r15=%016llx end_x14=%016llx%016llx end_x15=%016llx%016llx\n",
+           "end_r14=%016llx end_r15=%016llx end_x14=%016llx%016llx end_x15=%016llx%016llx "
+           "xaml_lea=%016llx bt4_64=%016llx\n",
            r32(ram, 0x30100), r32(ram, 0x30104),
            (unsigned long long)r64(ram, 0x30000), (unsigned long long)r64(ram, 0x30008),
            (unsigned long long)r64(ram, 0x30010), (unsigned long long)r64(ram, 0x30018),
@@ -859,7 +938,8 @@ int main(int argc, char **argv) {
            (unsigned long long)r64(ram, 0x30278), (unsigned long long)r64(ram, 0x30270),
            (unsigned long long)r64(ram, 0x30280), (unsigned long long)r64(ram, 0x30288),
            (unsigned long long)r64(ram, 0x30298), (unsigned long long)r64(ram, 0x30290),
-           (unsigned long long)r64(ram, 0x302A8), (unsigned long long)r64(ram, 0x302A0));
+           (unsigned long long)r64(ram, 0x302A8), (unsigned long long)r64(ram, 0x302A0),
+           (unsigned long long)r64(ram, 0x30030), (unsigned long long)r64(ram, 0x30038));
     engine_destroy(h.engine);
     return 0;
 }
@@ -1044,7 +1124,7 @@ def main() -> int:
         subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements', str(hv / 'Engine.entitlements'), str(edge_exe)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        edge_ref, _ = run_edge(edge_exe, edge_bin, {'LC_HVDBT_NO_T2': '1', 'LC_HVDBT_FAST_FLAGS': '0', 'LC_HVDBT_NO_AOT': '1'}, 't1-precise')
+        edge_ref, _ = run_edge(edge_exe, edge_bin, {'LC_HVDBT_NO_T2': '1', 'LC_HVDBT_NO_NATIVE_PEEP': '1', 'LC_HVDBT_FAST_FLAGS': '0', 'LC_HVDBT_NO_AOT': '1'}, 't1-precise')
         edge_t2, edge_err = run_edge(edge_exe, edge_bin, {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_NO_AOT': '1'}, 't2-all-on')
         if edge_t2 != edge_ref:
             sys.stderr.write(f'FAIL [edge:t2-all-on] mismatch vs t1-precise!\nref: {edge_ref}\ngot: {edge_t2}\n{edge_err}\n')
@@ -1052,6 +1132,109 @@ def main() -> int:
         if 'pf1=1 pf2=1' not in edge_t2 or 'pf1_cr2=0000000000090000 pf1_rdi=0000000000090000 pf1_rcx=000000000000000f' not in edge_t2:
             sys.stderr.write(f'FAIL [edge:t2-all-on] unexpected #PF state:\n{edge_t2}\n')
             return 1
+
+        # 3) Verify branch-density unrolling gate + t2_profitable zero-benefit rejection even under HVPRIO01 tier=2 (prio_max)!
+        br_c = work / 'branchy_lzma.c'
+        br_o = work / 'branchy_lzma.o'
+        br_img = work / 'branchy_lzma_img'
+        br_prio = work / 'branchy_lzma.hvprio'
+        br_c.write_text(r'''
+#include "flatlibc.h"
+#include <stdint.h>
+__attribute__((noinline, aligned(4096)))
+uint64_t branchy_bittree(const uint32_t *prob, uint64_t n, uint64_t state) {
+    uint64_t acc = state;
+    __asm__ volatile(
+        "1:\n"
+        "movl (%[p], %[s], 4), %%edx\n"
+        "cmpl $0x400, %%edx\n"
+        "jb 2f\n"
+        "addq $3, %[s]\n"
+        "testq $1, %[s]\n"
+        "jz 3f\n"
+        "xorq $0x55, %[acc]\n"
+        "jmp 4f\n"
+        "2:\n"
+        "addq $1, %[s]\n"
+        "testq $2, %[s]\n"
+        "jnz 3f\n"
+        "addq $0x11, %[acc]\n"
+        "jmp 4f\n"
+        "3:\n"
+        "rolq $3, %[acc]\n"
+        "4:\n"
+        "andq $63, %[s]\n"
+        "xorq %%rdx, %[acc]\n"
+        "decq %[n]\n"
+        "jnz 1b\n"
+        : [s] "+r"(state), [n] "+r"(n), [acc] "+r"(acc)
+        : [p] "r"(prob)
+        : "rdx", "cc");
+    return acc;
+}
+__attribute__((noinline, aligned(4096)))
+int flat_main(void) {
+    static uint32_t tbl[64];
+    for (int i = 0; i < 64; i++) tbl[i] = (uint32_t)((i * 97) & 0x7FF);
+    uint64_t r = branchy_bittree(tbl, 4096, 7);
+    printf("CHECKSUMS branchy=%016llx\n", (unsigned long long)r);
+    flush_out();
+    return 0;
+}
+''')
+        subprocess.run(['clang', *cflags, '-c', str(br_c), '-o', str(br_o)], check=True)
+        subprocess.run([
+            'ld', '-arch', 'x86_64', '-preload', '-e', '_flat_start', '-no_uuid', '-pagezero_size', '0',
+            '-segaddr', '__TEXT', '0x100000000000', '-segaddr', '__DATA', '0x100010000000',
+            '-o', str(br_img), str(br_o), str(flatlibc_o),
+        ], check=True)
+        nm_out = subprocess.check_output(['nm', str(br_img)], text=True)
+        sym_va = next(int(l.split()[0], 16) for l in nm_out.splitlines() if l.endswith(' _branchy_bittree'))
+        sym_page = sym_va & ~0xFFF
+        br_ro, _, _ = run_flat(['arch', '-x86_64', str(flatrun), str(br_img), '0'], {}, 'branchy-rosetta')
+        # Capture ONLY _branchy_bittree's isolated 4 KiB page hash from br_probe.aot (matched by page_offset / orig_rip)!
+        tmp_aot = work / 'br_probe.aot'
+        run_flat([str(engine_run), str(br_img), '0'],
+                 {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_AOT_CACHE': str(tmp_aot)}, 'branchy-probe')
+        raw_aot = tmp_aot.read_bytes()
+        nbuckets, = struct.unpack_from('<I', raw_aot, 24)
+        idx_off, = struct.unpack_from('<Q', raw_aot, 40)
+        br_page_hashes = set()
+        for bi in range(nbuckets):
+            kh, roff = struct.unpack_from('<QQ', raw_aot, idx_off + bi * 16)
+            if kh or roff:
+                ph, _rabi, _mb, _poff, _fl, orig_rip = struct.unpack_from('<QQIHHQ', raw_aot, roff)
+                if (orig_rip & ~0xFFF) == sym_page:
+                    br_page_hashes.add(ph)
+        assert len(br_page_hashes) == 1, f"Expected exact 1 page hash for _branchy_bittree page 0x{sym_page:x}, got {br_page_hashes}"
+        prio_buf = bytearray(struct.pack('<8sII', b'HVPRIO01', 1, 1))
+        prio_buf += struct.pack('<QB7x', next(iter(br_page_hashes)), 2)  # tier=2 (AOT_PRIO_TIER_MAX)
+        br_prio.write_bytes(prio_buf)
+        br_chk, _, br_err = run_flat(
+            [str(engine_run), str(br_img), '0'],
+            {
+                'ENGINE_FAST_FLAGS': '1',
+                'LC_HVDBT_T2_EAGER': '1',
+                'LC_HVDBT_T2_LOG': '1',
+                'LC_HVDBT_T2_STATS': '1',
+                'LC_HVDBT_NO_AOT': '1',
+                'LC_HVDBT_PRIORITY_PAGES': str(br_prio),
+            },
+            'branchy-prio-max',
+        )
+        assert br_chk == br_ro, f'branchy mismatch: {br_chk} vs {br_ro}'
+        for l in br_err.splitlines():
+            if '[hvdbt-t2] promoted rip=' in l:
+                m_rip = re.search(r'rip=([0-9a-fA-F]+)', l)
+                assert m_rip is not None
+                p_rip = int(m_rip.group(1), 16)
+                assert not (sym_page <= p_rip < sym_page + 4096), (
+                    f'Branchy zero-benefit loop on 0x{sym_page:x} must NOT promote or unroll under prio_max: {l}'
+                )
+        br_sum = next((l for l in br_err.splitlines() if '[hvdbt-t2-summary]' in l), '')
+        assert 'priority_t2_promoted=0' in br_sum, (
+            f'Expected priority_t2_promoted=0 on branchy zero-benefit prio_max page, got: {br_sum}'
+        )
 
         print(f'PASS [test-t2-iv-ldp-sched]: Rosetta bit-for-bit match (fast + precise + 5 ablations) & exact mid-unroll #PF/side-exit/alias')
         for l in fast_err.splitlines():

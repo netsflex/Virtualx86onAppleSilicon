@@ -451,6 +451,16 @@ static int imm_to(const Insn *in, int scratch) {
         v &= 0xff;
     if (!v)
         return XZR;
+    // Materialize masks such as 0x00ffffff in one word. ORR from ZR
+    // does not set flags, and the W form still zero-extends the result.
+    if (v > 0xffff && tr_opt_peep) {
+        u32 enc;
+        int wide = v > 0xffffffffULL;
+        if (logimm(v, wide, &enc)) {
+            E(((u32)wide << 31) | 0x32000000u | enc | (XZR << 5) | scratch);
+            return scratch;
+        }
+    }
     movimm(scratch, v);
     return scratch;
 }
@@ -532,6 +542,21 @@ static void emit_alu(const Insn *in, int live) {
     int dst_gpr = in->to_reg ? in->reg : in->rm;
     bool dst_high = in->to_reg ? in->high_reg : in->high_rm;
 
+    // Fast path: narrow (8/16-bit) sbb r, r -> 2..4 ARM64 insns, zero AD clobber!
+    if (narrow && alu == ALU_SBB && dst_is_reg && !mem && !use_imm && !dst_high &&
+        !in->high_reg && !in->high_rm && dst_gpr == src) {
+        if (live & F_A)
+            mov_reg(1, R_AF, XZR);
+        if (live & F_NZCV)
+            adc(0, 1, 1, S2, XZR, XZR); // sbcs wS2, wzr, wzr (exact N,Z,C,V and wS2 = -CF)
+        else
+            adc(0, 1, 0, S2, XZR, XZR); // sbc wS2, wzr, wzr
+        if (live & (F_P | F_A))
+            mov_reg(0, R_PF, S2);
+        bfi(1, dst_gpr, S2, 0, sz * 8);
+        return;
+    }
+
     // Fast path: 32/64-bit, no store. One flag-setting ALU instruction.
     if (!narrow && (dst_is_reg || !wb)) {
         int rd = !wb ? XZR : dst_gpr;
@@ -598,6 +623,16 @@ static void emit_alu(const Insn *in, int live) {
                     cfinv();
                 return;
             }
+        }
+        // SBC(d, all_ones) = AddWithCarry(d, 0, C). Our host C
+        // already represents !CF. This preserves NZCV and avoids loading
+        // the all-ones register. Keep the normal lazy AF path when needed.
+        if (tr_opt_peep && use_imm && alu == ALU_SBB && !(live & F_A) &&
+            imm == (sf ? -1LL : 0xffffffffLL)) {
+            adc(sf, 0, sets, rd, dst, XZR);
+            if ((live & F_P) && rd != R_PF)
+                mov_reg(0, R_PF, rd);
+            return;
         }
         if (use_imm)
             src = imm_to(in, S1);
@@ -981,14 +1016,25 @@ static u64 shift_helper_descriptor(const Insn *in, int kind) {
     return descriptor;
 }
 
+// The count has already been masked by the decoder. A zero count
+// preserves flags and data, but the memory form still checks write access.
+// Match the existing CL=0 path and keep faults at the guest instruction.
+static void emit_zero_count_shift(const Insn *in) {
+    if (!in->rm_reg) {
+        Addr a = addr_prepare(in, in->sz);
+        ldst(1, in->sz, S0, a);
+        ldst(0, in->sz, S0, a);
+    } else if (in->sz == 4) {
+        mov_reg(0, in->rm, in->rm);
+    }
+}
+
 static void emit_shift(const Insn *in, int live) {
     int sz = in->sz, sf = sz == 8, bits = sz * 8, kind = in->sub == SH_SAL ? SH_SHL : in->sub;
     bool mem = !in->rm_reg, rot = kind < SH_SHL, thru = kind == SH_RCL || kind == SH_RCR;
     Addr a = {0};
-    if (in->has_imm && !in->imm && !(thru && false)) {
-        // Masked count of zero: nothing happens except the implicit zero-extension of a 32-bit register.
-        if (!mem && sz == 4)
-            mov_reg(0, in->rm, in->rm);
+    if (in->has_imm && !in->imm) {
+        emit_zero_count_shift(in);
         return;
     }
     if (mem) {
@@ -1493,8 +1539,7 @@ static void emit_shd(const Insn *in, int live) {
     bool mem = !in->rm_reg, right = in->sub;
     Addr a = {0};
     if (in->has_imm && !in->imm) {
-        if (!mem && sz == 4)
-            mov_reg(0, in->rm, in->rm);
+        emit_zero_count_shift(in);
         return;
     }
     if (mem) {
@@ -1600,14 +1645,30 @@ static void emit_shd(const Insn *in, int live) {
 }
 
 // ---- multiply and divide ----
-// Flags after multiply: CF=OF=(hi != cmp). The other arithmetic flags are undefined and left.
+// EQ means the product fits. ARM C is inverted x86 CF, so set C:V to 10 if it fits, 01 otherwise.
+static void mul_flags_from_eq(void) {
+    cset(S4, 0);
+    add_imm(1, 0, 0, S4, S4, 1);
+    rmif(S4, 0, 3);
+}
+
 static void mul_flags(int hi, int cmp_val, int live) {
     if (!(live & (F_C | F_V)))
         return;
     add_reg(1, 1, 1, XZR, hi, cmp_val, 0);
-    cset(S4, 0);
-    add_imm(1, 0, 0, S4, S4, 1);
-    rmif(S4, 0, 3);
+    mul_flags_from_eq();
+}
+
+// Both inputs are read before any guest register is written, including EAX/EDX aliases.
+static void mul32_wide(int a, int b, bool sign, int live) {
+    // SMULL/UMULL Xtmp, Wa, Wb ignores the upper halves and retains the full product.
+    E((sign ? 0x9B207C00u : 0x9BA07C00u) | b << 16 | a << 5 | S2);
+    if (live & (F_C | F_V)) {
+        // CMP Xtmp, Wtmp, SXTW/UXTW subtracts the same extended low half as mul_flags.
+        // Keep the resulting N/Z and leave lazy PF/AF untouched, as in the generic path.
+        E(0xEB20001Fu | S2 << 16 | (sign ? 6u : 2u) << 13 | S2 << 5);
+        mul_flags_from_eq();
+    }
 }
 
 static void emit_mul1(const Insn *in, int live) {
@@ -1616,6 +1677,12 @@ static void emit_mul1(const Insn *in, int live) {
     if (!in->rm_reg)
         ldst(1, sz, S0, addr_prepare(in, sz));
     int s = in->rm_reg ? gpr_read(in->rm, sz, in->high_rm, S0) : S0;
+    if (sz == 4 && tr_opt_peep) {
+        mul32_wide(0, s, sign, live);
+        mov_reg(0, 0, S2);
+        lsr_imm(1, 2, S2, 32); // logical shift also clears the upper half of RDX
+        return;
+    }
     if (sz == 8) {
         if (sign)
             smulh(S2, 0, s);
@@ -1708,6 +1775,11 @@ static void emit_imul(const Insn *in, int live) {
     }
     if (sz == 4 && !(live & (F_C | F_V))) {
         mul(0, in->reg, a, s);
+        return;
+    }
+    if (sz == 4 && tr_opt_peep) {
+        mul32_wide(a, s, true, live);
+        mov_reg(0, in->reg, S2);
         return;
     }
     sext64(S3, a, sz);
@@ -1942,8 +2014,9 @@ static void emit_bitscan(const Insn *in, int live) {
     if (!in->rm_reg)
         ldst(1, sz, S0, addr_prepare(in, sz));
     int s0 = in->rm_reg ? in->rm : S0;
-    int s1 = (sz == 8) ? s0 : S1;
-    if (sz != 8)
+    bool direct = in->op == OP_POPCNT && tr_opt_hw_popcnt && tr_has_isa_cssc && sz >= 4;
+    int s1 = (sz == 8 || direct) ? s0 : S1;
+    if (sz != 8 && !direct)
         uext(S1, s0, sz);
     if (in->op == OP_BSF || in->op == OP_BSR) {
         logic_reg(1, 3, 0, XZR, s1, s1); // Z set for a zero source; the other flags are undefined
@@ -1971,11 +2044,13 @@ static void emit_bitscan(const Insn *in, int live) {
             mov_reg(0, R_PF, s1);
         return;
     }
-    if (sz == 8 && s1 != S1)
+    // CNT Wd, Wn ignores the upper half. Preserve other guest bits
+    // only for a 16-bit destination. The result also supplies ZF even
+    // when the input register aliases the destination.
+    if (sz == 8 && !direct)
         mov_reg(1, S1, s1);
     if (tr_opt_hw_popcnt && tr_has_isa_cssc) {
-        // FEAT_CSSC scalar CNT Wd/Xd (1 insn, no FP/SIMD crossing, works in Ring-0 & Ring-3).
-        cnt(sf, S2, S1);
+        cnt(sf, direct ? in->reg : S2, s1);
     } else if (tr_opt_hw_popcnt && (!tr_hybrid || tr_cpl == 3)) {
         // Hardware NEON POPCNT (4 insns vs 13-insn SWAR): ZF for a zero source, other arith flags clear.
         // Uses v27 (outside YMM8..15 cache pool {v24,v25,v29,v31}) so YMM cache stays warm.
@@ -1989,7 +2064,7 @@ static void emit_bitscan(const Insn *in, int live) {
         E(0x1E260000u | V_POP << 5 | (u32)S2);
     } else {
         // Pure-integer 64-bit SWAR popcnt (Ring-0 hybrid or LC_HVDBT_NO_HW_POPCNT=1).
-        // Preserves S1 for the ZF check below.
+        // The final count fits in the low byte of S2.
         lsr_imm(1, S2, S1, 1);
         and_imm_x(S2, S2, 0x5555555555555555ULL);
         add_reg(1, 1, 0, S2, S1, S2, 0);          // S2 = S1 - ((S1 >> 1) & 0x5555...)
@@ -2004,17 +2079,19 @@ static void emit_bitscan(const Insn *in, int live) {
         add_reg_sh(1, 0, 0, S2, S2, S2, 1, 32);
         and_imm_x(S2, S2, 0x7fULL);
     }
-    gpr_write(in->reg, sz, false, S2);
-    if (live) {
-        logic_reg(1, 3, 0, XZR, S1, S1); // N from the source's sign bit is wrong for popcnt: clear N below
-        rmif(XZR, 0, 8);
-        cfinv();
-        if (live & F_P) {
-            movimm(R_PF, 1);
-        }
-        if (live & F_A)
-            mov_reg(1, R_AF, R_PF);
+    if (!direct)
+        gpr_write(in->reg, sz, false, S2);
+    if (live & F_NZCV) {
+        // Count is in 0..64, so TST clears N and V along with host C.
+        int count = direct ? in->reg : S2;
+        logic_reg(0, 3, 0, XZR, count, count);
+        if (live & F_C)
+            cfinv();
     }
+    if (live & F_P)
+        movimm(R_PF, 1);
+    if (live & F_A)
+        mov_reg(1, R_AF, R_PF);
 }
 
 // ---- strings ----
@@ -2893,6 +2970,8 @@ void emit_int(const Insn *in, int live) {
         case OP_BSF:
         case OP_BSR:
         case OP_POPCNT:
+            // Early Windows boot needs kernel bit scans. emit_bitscan uses
+            // scalar CNT or integer SWAR for hybrid CPL 0, even with CR0.TS.
             emit_bitscan(in, live);
             break;
         case OP_TZCNT:

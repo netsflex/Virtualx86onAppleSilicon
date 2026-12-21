@@ -26,11 +26,8 @@ static void patch_b(u32 *at, const u32 *target) {
 }
 
 // Monitor mxcsr_apply, for the value Geekbench actually writes: exceptions masked,
-// no reserved bits, CR0.TS clear. Anything else is still the SVC.
+// no reserved bits. Dual-view FP_TRAP guarantees CR0.TS=0 && CR0.EM=0 here (0 runtime CR0 checks).
 void emit_ldmxcsr_s0(void) {
-    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
-    u32 *to_slow_ts = tr_cc;
-    tbz(1, S1, 3, 0);
     lsr_imm(0, S1, S0, 16);
     u32 *to_slow_hi = tr_cc;
     cbz(1, 0, S1, 0);
@@ -94,29 +91,16 @@ void emit_ldmxcsr_s0(void) {
 
     u32 *slow = tr_cc;
     svc(SVC_LDMXCSR);
-    patch_tb(to_slow_ts, slow);
     patch_cb(to_slow_hi, slow);
     patch_cb(to_slow_mask, slow);
     patch_b(skip_svc, tr_cc);
 }
 
 void emit_stmxcsr_ctrl_only_s0(void) {
-    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
-    u32 *to_slow = tr_cc;
-    tbz(1, S1, 3, 0);
     ldst(1, 4, S0, (Addr){.base = CTX, .imm = offsetof(EngineCtx, mxcsr)});
-    u32 *skip_svc = tr_cc;
-    b_rel(0);
-    u32 *slow = tr_cc;
-    svc(SVC_STMXCSR);
-    patch_tb(to_slow, slow);
-    patch_b(skip_svc, tr_cc);
 }
 
 void emit_stmxcsr_s0(void) {
-    ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
-    u32 *to_slow = tr_cc;
-    tbz(1, S1, 3, 0);
     E(0xD53B4420u | S0); // mrs x, fpsr
     ldst(1, 4, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, mxcsr)});
     logic_imm(1, 0, S2, S0, 1);
@@ -125,12 +109,6 @@ void emit_stmxcsr_s0(void) {
     ubfx(0, S3, S0, 1, 4);
     logic_sh(0, 1, 0, S2, S2, S3, 0, 2);
     logic_reg(0, 1, 0, S0, S1, S2);
-    u32 *skip_svc = tr_cc;
-    b_rel(0);
-    u32 *slow = tr_cc;
-    svc(SVC_STMXCSR);
-    patch_tb(to_slow, slow);
-    patch_b(skip_svc, tr_cc);
 }
 
 // kind: 2 s, 3 d, 4 q
@@ -622,24 +600,10 @@ static void emit_ssse3(const Insn *in) {
     }
 }
 
-// addsubps and addsubpd: 3-4 insn pure NEON fast path when !tr_precise_flags; lane-by-lane under precise flags.
+// addsubps and addsubpd: lane-by-lane scalar ops ensure exact x86 MXCSR sticky flags (no spurious discarded-lane PE/UE).
 static void emit_addsub(const Insn *in) {
     bool isd = in->pfx == 0x66;
     int s = src_op(in, 4, true), d = in->reg;
-    if (!tr_precise_flags) {
-        if (isd) {
-            RRR(0x4EE0D400u, V_S0, d, s); // fsub .2d
-            RRR(0x4E60D400u, V_S1, d, s); // fadd .2d
-            ins_elem(V_S0, 1, V_S1, 1, 8);
-            vmov(d, V_S0);
-        } else {
-            RRR(0x4EA0D400u, V_S0, d, s); // fsub .4s
-            RRR(0x4E20D400u, V_S1, d, s); // fadd .4s
-            RR(0x4EA00800u, V_S0, V_S0);  // rev64 .4s -> [sub1, sub0, sub3, sub2]
-            RRR(0x4E806800u, d, V_S0, V_S1); // trn2 .4s -> [sub0, add1, sub2, add3]
-        }
-        return;
-    }
     int bytes = isd ? 8 : 4, lanes = 16 / bytes;
     u32 ftype = isd ? 1u << 22 : 0;
     for (int i = 0; i < lanes; i++) {
@@ -995,10 +959,10 @@ static void emit_sse41(const Insn *in, int live) {
         static const u8 kind[6] = {3, 2, 1, 3, 2, 3}, from[6] = {0, 0, 0, 1, 1, 2}, to[6] = {1, 2, 3, 2, 3, 3};
         int k = opc & 7, s = src_op(in, kind[k], false);
         u32 base = opc < 0x30 ? 0x0F00A400u : 0x2F00A400u;
-        vmov(V_S0, s);
-        for (int w = from[k]; w < to[k]; w++)
-            RR(base | 1u << (19 + w), V_S0, V_S0);
-        vmov(d, V_S0);
+        for (int w = from[k]; w < to[k]; ++w) {
+            RR(base | (1u << (19 + w)), d, s);
+            s = d;
+        }
         return;
     }
     if (opc == 0x2A) { // movntdqa
@@ -1580,6 +1544,11 @@ static void emit_mmx(const Insn *in, int live) {
 }
 
 void emit_sse(const Insn *in, int live) {
+    if (tr_is_fp_trap()) {
+        sse_mmx_seq_break();
+        svc(SVC_SIMD_TRAP);
+        return;
+    }
     bool intop = in->op == OP_SSE && in->sub == 0 &&
                  ((in->opc >= 0x60 && in->opc <= 0x76) || (in->opc >= 0xD1 && in->opc <= 0xFE && in->opc != 0xE6));
     bool is_mmx = in->op == OP_SSE && in->sub == 0 && in->pfx == 0 &&
@@ -2301,32 +2270,19 @@ static void emit_sse_core(const Insn *in, int live) {
     }
 }
 
-// Conservative straight-line deadness check for 128-bit SSE PMADDUBSW+PMADDWD+PADDD 3-insn fusion.
-static bool sse_xmm_dead_after(const Insn *list, int after_idx, int count, const bool *is_target, int r) {
-    for (int k = after_idx + 1; k < count; k++) {
-        if (is_target && is_target[k])
-            return false;
-        const Insn *nk = &list[k];
-        if (nk->op != OP_SSE) {
-            if (nk->op == OP_EXT || nk->op == OP_X87 || nk->op == OP_JCC || nk->op == OP_JRCXZ ||
-                nk->op == OP_JMP || nk->op == OP_JMPI || nk->op == OP_CALL || nk->op == OP_CALLI ||
-                nk->op == OP_RET || insn_is_terminator(nk) || nk->op >= OP_SYSCALL)
-                return false;
-            continue;
-        }
-        // Only recognize clean full-128b overwrites (movdqu/movdqa/movups/movaps load, pxor r,r) that do not read r.
-        if (nk->sub == 0 && !nk->rm_reg && nk->reg == (u8)r &&
-            (nk->opc == 0x6F || nk->opc == 0x28 || nk->opc == 0x10))
-            return true;
-        if (nk->sub == 0 && nk->rm_reg && nk->reg == (u8)r && nk->rm == (u8)r &&
-            (nk->opc == 0xEF || nk->opc == 0x57)) // pxor/xorps r, r
-            return true;
-        return false;
-    }
-    return false;
+// Do not discard a product across a PcMap boundary. A later load can
+// fault before overwriting it, and PXOR without 66 only touches MMX.
+// Consume an adjacent register clear in the same emitted group instead.
+static bool sse_clears_product(const Insn *in, int tmp) {
+    return in->op == OP_SSE && in->sub == 0 && in->rm_reg && !in->memop &&
+           in->reg == tmp && in->rm == tmp &&
+           ((in->opc == 0xEF && in->pfx == 0x66) ||
+            (in->opc == 0x57 && (in->pfx == 0 || in->pfx == 0x66)));
 }
 
 bool sse_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_target, int *out_consumed) {
+    if (tr_is_fp_trap())
+        return false;
     if (!tr_has_isa_i8mm && !tr_has_isa_dp)
         return false;
     if (idx + 1 >= count || (is_target && is_target[idx + 1]))
@@ -2349,21 +2305,24 @@ bool sse_try_emit_madd_dot(const Insn *list, int idx, int count, const bool *is_
     bool accum = false;
     int dst_reg = tmp;
     int consumed = 2;
-    if (!tr_precise_flags && idx + 2 < count && !(is_target && is_target[idx + 2]) &&
-        in1->next == list[idx + 2].rip) {
+    if (!tr_precise_flags && idx + 3 < count &&
+        !(is_target && (is_target[idx + 2] || is_target[idx + 3])) &&
+        in1->next == list[idx + 2].rip && list[idx + 2].next == list[idx + 3].rip) {
         const Insn *in2 = &list[idx + 2];
         // in2: SSE2 PADDD acc, tmp (66 0F FE -> sub=0, pfx=0x66, opc=0xFE, rm_reg, rm==tmp, reg!=tmp)
         if (in2->op == OP_SSE && in2->sub == 0 && in2->pfx == 0x66 && in2->opc == 0xFE &&
             in2->rm_reg && in2->rm == (u8)tmp && in2->reg != (u8)tmp &&
-            sse_xmm_dead_after(list, idx + 2, count, is_target, tmp)) {
+            sse_clears_product(&list[idx + 3], tmp)) {
             accum = true;
             dst_reg = in2->reg;
-            consumed = 3;
+            consumed = 4;
         }
     }
 
     int s = src_op(in0, 4, true); // loads mem into V_MEM first (exact #PF at in0->rip)
     ext_emit_madd_dot_lane128(dst_reg, tmp, s, ones_reg, accum, false);
+    if (accum)
+        E(0x6F00E400u | (u32)tmp); // movi vd.2d, #0 (preserve YMM upper)
     *out_consumed = consumed;
     return true;
 }

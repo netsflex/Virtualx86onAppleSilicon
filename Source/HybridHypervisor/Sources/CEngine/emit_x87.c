@@ -15,6 +15,17 @@
 _Thread_local bool tr_x87_resident = false;
 static u32 tr_x87_fold_mask = 7;
 
+bool x87_nonres_fast(void) {
+    static int mode = -1;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (__builtin_expect(m < 0, 0)) {
+        const char *e = getenv("VAG_X87_MODE");
+        m = (e && strcmp(e, "fast") == 0) ? 1 : 0;
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return m != 0;
+}
+
 void x87_set_resident_mode(bool resident) {
     tr_x87_resident = resident;
 }
@@ -37,12 +48,34 @@ static int mem_kind(int esc, int reg) {
 
 static inline int sw_reg(void) { return tr_x87_resident ? 8 : S3; }
 
-static void call_monitor(const Insn *in) {
+static void call_x87_monitor(const Insn *in, u32 flags) {
     svc(SVC_X87);
-    E((u32)(in->sub == 8 ? 0xFFFF : in->sub << 8 | in->opc) | (u32)in->seg << 16 | (in->pfx == 0x66 ? 1u << 18 : 0));
+    E(flags | (u32)(in->sub == 8 ? 0xFFFF : in->sub << 8 | in->opc) | (u32)in->seg << 16 | (in->pfx == 0x66 ? 1u << 18 : 0));
     tr_aot_note_gva64_lit(tr_cc);
     E((u32)in->rip);
     E((u32)(in->rip >> 32));
+}
+
+static void call_monitor(const Insn *in) {
+    call_x87_monitor(in, 0);
+}
+
+// Match the monitor's saved exception environment on successful memory
+// instructions. AD still contains the operand address. Record the relocation
+// for cached blocks, and never update these fields ahead of a guest store.
+static void nonres_mem_env(const Insn *in, int tmp) {
+    if (tr_x87_resident)
+        return;
+    ldst(0, 8, AD, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fdp)});
+    tr_emit_movimm_gva(tmp, in->rip, tr_compat);
+    ldst(0, 8, tmp, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fip)});
+    movimm(tmp, in->sub << 8 | in->opc);
+    ldst(0, 2, tmp, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fop)});
+    int seg = in->seg == 1 ? 4 : in->seg == 2 ? 5 : 3;
+    ldst(1, 2, tmp, (Addr){.base = CTX, .imm = offsetof(EngineCtx, seg_sel) + 2});
+    ldst(0, 2, tmp, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcs)});
+    ldst(1, 2, tmp, (Addr){.base = CTX, .imm = offsetof(EngineCtx, seg_sel) + seg * 2});
+    ldst(0, 2, tmp, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fds)});
 }
 
 typedef struct {
@@ -148,12 +181,20 @@ static inline void emit_fpsr_restore_if_changed(int saved, int tmp) {
 }
 // Pure-integer trunc(f64) -> int64 in S4 for |x| < 2^62 (0 FP insns, 0 FPSR touch, 0 NZCV touch).
 // Inputs: S4 = f64 bits, S1 = exp64 (< 1085). Clobbers S1, S2, S5. Output: S4 = (i64)trunc(x).
-static void emit_f64_trunc_int(void) {
+// For a non-resident FISTTP m64, stage PE in S3 until the guest write
+// succeeds. Shift out the integer part, including the implicit leading bit.
+static void emit_f64_trunc_int(bool stage_pe) {
     add_imm(0, 1, 0, S1, S1, 1023);        // W_S1 = e = exp64 - 1023
     u32 *lt_one = tr_cc;
     tbz(1, S1, 31, 0);                     // tbnz W_S1, #31, lt_one (|x| < 1.0 -> 0)
     asr_imm(1, S5, S4, 63);                // X_S5 = sign mask (0 or -1)
     lsl_imm(1, S4, S4, 11);                // X_S4 = mantissa << 11
+    if (stage_pe) {
+        add_imm(0, 0, 0, S2, S1, 1); // e + 1 in [1, 62]
+        var_shift(1, 0, S2, S4, S2);
+        cbz(0, 1, S2, 2);
+        emit_logic_imm32(1, S3, S3, 1u << 21);
+    }
     movimm(S2, 1ULL << 63);
     logic_reg(1, 1, 0, S4, S4, S2);        // X_S4 = sig64 (implicit leading 1 at bit 63)
     movimm(S2, 63);
@@ -164,6 +205,11 @@ static void emit_f64_trunc_int(void) {
     u32 *done = tr_cc;
     b_rel(0);
     *lt_one |= ((u32)(tr_cc - lt_one) & 0x3fffu) << 5;
+    if (stage_pe) {
+        lsl_imm(1, S2, S4, 1); // nonzero magnitude below one
+        cbz(0, 1, S2, 2);
+        emit_logic_imm32(1, S3, S3, 1u << 21);
+    }
     movimm(S4, 0);
     patch_b(done);
 }
@@ -267,12 +313,27 @@ static void emit_x87_guard_masked(SlowList *sl) {
     add_cbz(sl, 1, 0, S1);
 }
 
-// Guard: CR0.(TS|EM)==0, FSW.ES==0, and (fcw & 0x0E3F) == 0x023F (all 6 masked, RNE, PC=53/64).
+// FPCR tracks SSE state. A non-default SSE rounding mode or FTZ/DAZ
+// must not change x87 arithmetic, even after a Tier-2 bailout.
+static void emit_x87_guard_mxcsr(SlowList *sl) {
+    // Verify MXCSR has RNE rounding and no FTZ/DAZ ((mxcsr & 0xE040) == 0).
+    ldst(1, 4, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, mxcsr)});
+    movimm(S5, 0xE040);
+    logic_reg(0, 0, 0, S1, S1, S5);
+    add_cbz(sl, 1, 0, S1);
+}
+
+// An FP64 operation rounds to 53 significant bits at each instruction.
+// Include both precision-control bits. PC=64 (e.g. FNINIT) must retain
+// extended intermediate precision in the monitor until an explicit store.
+// Keep FLDCW, Tier-2 and Monitor/vectors.s in sync with this condition.
+// Guard: CR0.(TS|EM)==0, FSW.ES==0, and (fcw & 0x0F3F) == 0x023F (all 6 masked, RNE, PC=53).
 // Used for arithmetic, compare, sqrt, transcendentals, and narrowing m32 stores.
-static void emit_x87_guard_fcw(SlowList *sl) {
+static void emit_x87_guard_precision(SlowList *sl, bool exact_only) {
+    emit_x87_guard_mxcsr(sl);
     if (tr_x87_resident) {
         add_tbz(sl, 0, 9, 8);  // !CR0.(TS|EM)
-        add_tbz(sl, 0, 9, 9);  // (fcw & 0x0E3F) == 0x023F
+        add_tbz(sl, 0, 9, 9);  // (fcw & 0x0F3F) == 0x023F
         add_tbz(sl, 1, 8, 23); // FSW.ES
         return;
     }
@@ -283,11 +344,17 @@ static void emit_x87_guard_fcw(SlowList *sl) {
     ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     add_tbz(sl, 1, S3, 23);
     ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
-    movimm(S5, 0x0E3F);
+    // PC=64 is also safe if the binary64 result is proven exact before
+    // commit and both inputs were represented losslessly.
+    movimm(S5, exact_only ? 0x0E3F : 0x0F3F);
     logic_reg(0, 0, 0, S1, S1, S5);
     movimm(S5, 0x023F);
     logic_reg(0, 2, 0, S1, S1, S5);
     add_cbz(sl, 1, 0, S1);
+}
+
+static void emit_x87_guard_fcw(SlowList *sl) {
+    emit_x87_guard_precision(sl, false);
 }
 
 // Compute physical reg index p = (top + i) & 7 into `rd`, and verify tag bit is set (non-empty).
@@ -306,22 +373,19 @@ static void emit_st_phys_nonempty(int rd, int i, SlowList *sl) {
     add_cbz(sl, 0, 0, S5); // empty -> slow
 }
 
-// Helper: exact IEEE-754 round-to-nearest-even narrowing from 80-bit extended (reg_m = 64-bit significand,
-// reg_e = biased_exp - 15361 in [0, 2044], reg_es = raw fp_exp word with sign in bit 15) into f64 bits in reg_m.
-// Preserves NZCV (no flag-setting ops). Bails to slow path for unnormals (bit 63 == 0) or exp >= 17406 (carry overflow).
-static void emit_f80_to_f64_rne(int reg_m, int reg_e, int reg_es, SlowList *sl) {
-    add_tbz(sl, 0, reg_m, 63);            // unnormal (integer bit == 0) -> slow
-    ubfx(1, S2, reg_m, 0, 11);            // S2 = rem = m & 0x7FF
-    lsr_imm(1, reg_m, reg_m, 11);         // reg_m = q = m >> 11 (bit 52 == 1, bit 0 == LSB)
-    add_imm(1, 0, 0, S2, S2, 0x3FF);      // S2 = rem + 0x3FF
-    lsl_imm(1, reg_e, reg_e, 52);         // reg_e = (e64 - 1) << 52
-    add_reg(1, 0, 0, reg_e, reg_e, reg_m, 0); // reg_e = ((e64 - 1) << 52) + q
-    ubfx(1, reg_m, reg_m, 0, 1);          // reg_m = lsb
-    add_reg(1, 0, 0, S2, S2, reg_m, 0);   // S2 = rem + 0x3FF + lsb
-    lsr_imm(1, S2, S2, 11);               // S2 = RNE carry in {0, 1}
-    add_reg(1, 0, 0, reg_m, reg_e, S2, 0); // reg_m = rounded exponent + mantissa (handles mantissa carry into exp!)
-    ubfx(1, S2, reg_es, 15, 1);           // S2 = sign
-    bfi(1, reg_m, S2, 63, 1);             // reg_m = sign | f64
+// Cache only exact binary64 values. FLD, register moves and loop entry are
+// not rounding points. The monitor retains the low 11 significand bits and
+// applies the guest rounding mode when an operation actually narrows them.
+// Callers range-check reg_e (biased exponent minus 15361) and handle zero.
+static void emit_f80_to_f64_exact(int reg_m, int reg_e, int reg_es, SlowList *sl) {
+    add_tbz(sl, 0, reg_m, 63);             // unnormal
+    ubfx(1, S2, reg_m, 0, 11);
+    add_cbz(sl, 1, 1, S2);                 // cannot cache without rounding
+    lsr_imm(1, reg_m, reg_m, 11);
+    lsl_imm(1, reg_e, reg_e, 52);
+    add_reg(1, 0, 0, reg_m, reg_e, reg_m, 0); // explicit leading bit adds 1 to exponent
+    ubfx(1, S2, reg_es, 15, 1);
+    bfi(1, reg_m, S2, 63, 1);
 }
 
 // Load physical slot `phys` into `dreg`.
@@ -355,7 +419,7 @@ static void emit_load_cached_d(int phys, int dreg, SlowList *sl) {
         add_imm(0, 0, 0, S2, S1, 3);
         add_tbz(sl, 1, S2, 11);
 
-        emit_f80_to_f64_rne(S4, S1, S5, sl);
+        emit_f80_to_f64_exact(S4, S1, S5, sl);
         u32 *cache_it = tr_cc;
         b_rel(0);
 
@@ -403,7 +467,7 @@ static void emit_load_cached_d(int phys, int dreg, SlowList *sl) {
     add_imm(0, 0, 0, S2, S1, 3);
     add_tbz(sl, 1, S2, 11);
 
-    emit_f80_to_f64_rne(S4, S1, S5, sl);
+    emit_f80_to_f64_exact(S4, S1, S5, sl);
     u32 *cache_it = tr_cc;
     b_rel(0);
 
@@ -593,7 +657,7 @@ static void load_m80_fast(const Insn *in) {
     add_imm(0, 0, 0, S2, S4, 3);
     add_tbz(&sl, 1, S2, 11);
 
-    emit_f80_to_f64_rne(S0, S4, S1, &sl);
+    emit_f80_to_f64_exact(S0, S4, S1, &sl);
     u32 *have_d = tr_cc;
     b_rel(0);
 
@@ -695,8 +759,8 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
         }
         emit_pop_st0(S3);
     } else {
-        ldst(0, 8, S4, a);
         ldst(0, 2, S5, hi);
+        ldst(0, 8, S4, a);
         emit_pop_st0(S0);
     }
     u32 *done = tr_cc;
@@ -708,8 +772,8 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
         emit_ad_from_in(in);
     }
     call_monitor(in);
-    ldst(0, 8, S0, a);
     ldst(0, 2, S1, hi);
+    ldst(0, 8, S0, a);
     ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     emit_slow_sync_sw();
     patch_b(done);
@@ -718,9 +782,9 @@ static void store_m80_fast(const Insn *in, Addr a, Addr hi) {
 }
 
 static inline void res_update_w9_fcw(int fcw_reg) {
-    // w9[31:16] = fcw_reg[15:0]; w9[9] = ((fcw_reg & 0x0E3F) == 0x023F)
+    // w9[31:16] = fcw_reg[15:0]; w9[9] = ((fcw_reg & 0x0F3F) == 0x023F)
     bfi(0, 9, fcw_reg, 16, 16);
-    movimm(S1, 0x0E3F);
+    movimm(S1, 0x0F3F);
     logic_reg(0, 0, 0, S1, fcw_reg, S1);
     movimm(S2, 0x023F);
     logic_reg(0, 2, 0, S1, S1, S2); // eor: 0 iff EQ
@@ -803,23 +867,21 @@ static void load_fast_fp(const Insn *in, bool is32) {
     emit_x87_guard_masked(&sl);
     if (tr_x87_resident) {
         Addr a = addr_prepare(in, is32 ? 4 : 8);
-        if (is32) {
-            x87_vldst(2, true, V_S0, a);
-            mrs_fpsr(S1);
-            fcvt_d_s(V_S0, V_S0);
-            emit_fpsr_restore_if_changed(S1, S2);
-            fmov_x_d(S0, V_S0);
-        } else {
-            ldst(1, 8, S0, a);
-        }
-    } else {
-        if (is32) {
-            fmov_s_w(V_S0, S0);
-            mrs_fpsr(S1);
-            fcvt_d_s(V_S0, V_S0);
-            emit_fpsr_restore_if_changed(S1, S2);
-            fmov_x_d(S0, V_S0);
-        }
+        ldst(1, is32 ? 4 : 8, S0, a);
+    }
+    // Test the exponent before conversion. A denormal can set x87 DE
+    // even if widening produces a perfectly normal FP64 number. Preserve
+    // signed zero, and let the monitor distinguish infinities and NaNs.
+    ubfx(!is32, S1, S0, is32 ? 23 : 52, is32 ? 8 : 11);
+    add_imm(0, 0, 0, S2, S1, 1);
+    add_tbz(&sl, 1, S2, is32 ? 8 : 11);
+    cbz(1, 0, S1, 3);
+    lsl_imm(!is32, S2, S0, 1);
+    add_cbz(&sl, 1, !is32, S2);
+    if (is32) {
+        fmov_s_w(V_S0, S0);
+        fcvt_d_s(V_S0, V_S0);
+        fmov_x_d(S0, V_S0);
     }
     emit_push_cached_x64(S0, &sl);
     u32 *done = tr_cc;
@@ -922,11 +984,86 @@ static inline void emit_fcom_body(int p0, bool pop) {
     emit_fcom_body_regs(p0, V_S0, V_S1, pop, true);
 }
 
+// A popped x87 slot is still visible to MMX and FXSAVE. Write the
+// physical FP80 value now, in addition to the cached FP64 view. S0
+// holds the physical slot. S4 is a normal binary64 value or signed zero.
+static void sync_exact_mem_result(void) {
+    ubfx(1, S5, S4, 52, 11);
+    u32 *zero = tr_cc;
+    cbz(0, 0, S5, 0);
+    movimm(S1, 15360);
+    add_reg(0, 0, 0, S5, S5, S1, 0);
+    lsl_imm(1, S2, S4, 11);
+    movimm(S1, 1ULL << 63);
+    logic_reg(1, 1, 0, S2, S2, S1);
+    u32 *done = tr_cc;
+    b_rel(0);
+    patch_cbz_here(zero);
+    movimm(S2, 0);
+    patch_b(done);
+    ubfx(1, S1, S4, 63, 1);
+    bfi(0, S5, S1, 15, 1);
+    add_reg(1, 0, 0, S1, CTX, S0, 3);
+    ldst(0, 8, S2, (Addr){.base = S1, .imm = offsetof(EngineCtx, mm)});
+    add_reg(1, 0, 0, S1, CTX, S0, 1);
+    ldst(0, 2, S5, (Addr){.base = S1, .imm = offsetof(EngineCtx, fp_exp)});
+}
+
+// Only commit exact arithmetic. Isolate sticky SSE flags for a single
+// register-only instruction. With finite normal/zero inputs, add/sub/mul
+// can set only OFC, UFC and IXC (bits 2..4). Unrelated sticky flags need
+// no serializing write. All other paths check the entire FPSR.
+static void begin_x87_scalar_arith(bool finite_basic) {
+    mrs_fpsr(S1);
+    if (finite_basic)
+        ubfx(0, S2, S1, 2, 3);
+    cbz(0, 1, finite_basic ? S2 : S1, 2);
+    msr_fpsr(XZR);
+}
+
+static void finish_x87_scalar_arith(SlowList *sl, bool finite_basic) {
+    mrs_fpsr(S2);
+    logic_reg(1, 2, 0, S5, S1, S2);
+    cbz(0, 1, S5, 2);
+    msr_fpsr(S1);
+    // Test the operation's flags, not the XOR. It can re-raise a flag
+    // that was already set before the operation.
+    if (finite_basic)
+        ubfx(0, S2, S2, 2, 3);
+    add_cbz(sl, 1, 1, S2);
+}
+
+static void commit_exact_status(void) {
+    bfi(0, sw_reg(), XZR, 25, 1); // exact result clears FSW.C1
+    emit_commit_sw();
+}
+
+// Exclude infinities, NaNs and denormals even when FPSR would stay
+// clear. Both signed zeroes are safe. Only S1 and S2 are scratch.
+static void guard_normal_or_zero(SlowList *sl, int bits) {
+    lsl_imm(1, S2, bits, 1);
+    u32 *zero = tr_cc;
+    cbz(0, 1, S2, 0);
+    ubfx(1, S1, bits, 52, 11);
+    add_cbz(sl, 0, 0, S1);
+    add_imm(0, 0, 0, S1, S1, 1);
+    add_tbz(sl, 1, S1, 11);
+    patch_cbz_here(zero);
+}
+
 // Fast DC m64, D8 m32, DA int32, DE int16 arithmetic & compare.
 // kind_mode: 0=m64, 1=m32, 2=int32, 3=int16
 static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
     SlowList sl = {.n = 0};
-    emit_x87_guard_fcw(&sl);
+    bool exact64 = !tr_x87_resident && kind_mode == 0 && reg != 2 && reg != 3;
+    bool finite_basic = exact64 && reg < 6;
+    // Keep the already loaded operand unchanged even on guard failure.
+    // A second read can observe different data or trigger MMIO twice.
+    if (!tr_x87_resident)
+        fmov_d_x(V_MEM, S0);
+    emit_x87_guard_precision(&sl, exact64);
+    if (exact64)
+        guard_normal_or_zero(&sl, S0);
     if (tr_x87_resident) {
         int acc = kind_mode == 0 ? 8 : kind_mode == 3 ? 2 : 4;
         Addr fa = addr_prepare(in, acc);
@@ -959,10 +1096,14 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
     }
     emit_st_phys_nonempty(S0, 0, &sl);
     emit_load_cached_d(S0, V_S0, &sl);
+    if (exact64) {
+        fmov_x_d(S4, V_S0);
+        guard_normal_or_zero(&sl, S4);
+    }
     if (reg == 2 || reg == 3) {
         emit_fcom_body(S0, reg == 3);
     } else {
-        mrs_fpsr(S1);
+        begin_x87_scalar_arith(finite_basic);
         switch (reg) {
             case 0: fadd_d(V_S0, V_S0, V_S1); break;
             case 1: fmul_d(V_S0, V_S0, V_S1); break;
@@ -971,8 +1112,16 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
             case 6: fdiv_d(V_S0, V_S0, V_S1); break;
             case 7: fdiv_d(V_S0, V_S1, V_S0); break;
         }
-        emit_fpsr_restore_if_changed(S1, S2);
+        finish_x87_scalar_arith(&sl, finite_basic);
+        if (exact64) {
+            // An exact result can still be subnormal in binary64.
+            fmov_x_d(S4, V_S0);
+            guard_normal_or_zero(&sl, S4);
+            sync_exact_mem_result();
+        }
+        commit_exact_status();
         emit_store_cached_d(V_S0, S0);
+        nonres_mem_env(in, S1);
     }
     u32 *done = tr_cc;
     b_rel(0);
@@ -982,7 +1131,10 @@ static void arith_mem_fast(const Insn *in, int reg, int kind_mode) {
         E(0x4F00E400u | V_MEM);
         emit_ad_from_in(in);
     }
-    ldst(1, kind_mode == 0 ? 8 : kind_mode == 3 ? 2 : 4, S0, (Addr){.base = AD});
+    if (tr_x87_resident)
+        ldst(1, kind_mode == 0 ? 8 : kind_mode == 3 ? 2 : 4, S0, (Addr){.base = AD});
+    else
+        fmov_x_d(S0, V_MEM);
     call_monitor(in);
     patch_b(done);
     if (tr_x87_resident)
@@ -1029,7 +1181,7 @@ static void fist_int_fast(const Insn *in, Addr a, bool is16, bool pop, bool chop
     add_reg(0, 1, 0, S2, S1, S2, 0);
     add_tbz(&sl, 0, S2, 31);
     if (chop) {
-        emit_f64_trunc_int(); // X_S4 = truncated int (0 FP insns, 0 FPSR touch)
+        emit_f64_trunc_int(false); // X_S4 = truncated int (0 FP insns, 0 FPSR touch)
     } else {
         emit_fcw_round_dispatch(0); // W_S4 = rounded int32
     }
@@ -1079,6 +1231,9 @@ static void fild_m64_fast(const Insn *in) {
     logic_reg(0, 0, 0, S5, sr, S1);
     add_cbz(&sl, 1, 0, S5);
 
+    // The source has been read and all slow exits precede the first
+    // write. AD becomes scratch below, so capture FDP now.
+    nonres_mem_env(in, S4);
     u32 *is_zero = tr_cc;
     cbz(0, 1, S0, 0);
 
@@ -1121,8 +1276,7 @@ static void fild_m64_fast(const Insn *in) {
     }
     call_monitor(in);
     patch_b(done);
-    if (tr_x87_resident)
-        tr_ad_page = ~0ULL;
+    tr_ad_page = ~0ULL; // FILD uses AD as scratch in both paths
 }
 
 // Dual-path EL0 FISTP m64 (DF /7) and FISTTP m64 (DD /1): cached double + exact 64-bit integer path.
@@ -1155,10 +1309,28 @@ static void fistp_m64_fast(const Insn *in, Addr a, bool chop) {
     add_reg(0, 1, 0, S2, S1, S2, 0);
     add_tbz(&sl, 0, S2, 31);
     if (chop) {
-        emit_f64_trunc_int(); // X_S4 = truncated int64 (0 FP insns, 0 FPSR touch)
+        emit_f64_trunc_int(!tr_x87_resident); // X_S4 = truncated int64 (0 FP insns, 0 FPSR touch)
     } else {
+        if (!tr_x87_resident)
+            guard_normal_or_zero(&sl, S4);
         fmov_d_x(V_S0, S4);
         emit_fcw_round_dispatch(1); // X_S4 = rounded int64
+        if (!tr_x87_resident) {
+            // The integer rounded from a binary64 is itself exactly
+            // representable. Compare absolute IEEE encodings without
+            // touching NZCV. A negative difference means rounding up
+            // in magnitude. Stage PE and C1 until the store succeeds.
+            E(0x9E620000u | (u32)S4 << 5 | V_S1); // scvtf dV_S1, xS4
+            fmov_x_d(S1, V_S0);
+            fmov_x_d(S2, V_S1);
+            ubfx(1, S1, S1, 0, 63);
+            ubfx(1, S2, S2, 0, 63);
+            add_reg(1, 1, 0, S1, S1, S2, 0);
+            cbz(0, 1, S1, 2);
+            emit_logic_imm32(1, S3, S3, 1u << 21);
+            lsr_imm(1, S1, S1, 63);
+            bfi(0, S3, S1, 25, 1);
+        }
     }
     if (tr_x87_resident) {
         mov_reg(0, S3, S0); // preserve p0 across addr_prepare
@@ -1168,7 +1340,10 @@ static void fistp_m64_fast(const Insn *in, Addr a, bool chop) {
         emit_pop_st0(S3);
     } else {
         ldst(0, 8, S4, a);
+        if (chop)
+            bfi(0, S3, XZR, 25, 1);
         emit_pop_st0(S0);
+        nonres_mem_env(in, S1);
     }
     u32 *done_d = tr_cc;
     b_rel(0);
@@ -1218,7 +1393,9 @@ static void fistp_m64_fast(const Insn *in, Addr a, bool chop) {
         emit_pop_st0(S3);
     } else {
         ldst(0, 8, S4, a);
+        bfi(0, S3, XZR, 25, 1); // exact integer
         emit_pop_st0(S0);
+        nonres_mem_env(in, S1);
     }
     u32 *done = tr_cc;
     b_rel(0);
@@ -1228,8 +1405,9 @@ static void fistp_m64_fast(const Insn *in, Addr a, bool chop) {
         E(0x4F00E400u | V_MEM);
         emit_ad_from_in(in);
     }
-    call_monitor(in);
+    call_x87_monitor(in, tr_x87_resident ? 0 : X87_DEFER_MEM_ENV);
     ldst(0, 8, S0, a);
+    nonres_mem_env(in, S1);
     ldst(0, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
     emit_slow_sync_sw();
     patch_b(done);
@@ -1899,7 +2077,7 @@ static bool try_fast_reg(const Insn *in) {
         emit_load_cached_d(S0, V_S0, &sl);
         emit_load_cached_d(AD, V_S1, &sl);
         int dst_phys = (esc == 0) ? S0 : AD;
-        mrs_fpsr(S1);
+        begin_x87_scalar_arith(false);
         if (esc == 0) {
             switch (reg) {
                 case 0: fadd_d(V_S0, V_S0, V_S1); break;
@@ -1919,7 +2097,8 @@ static bool try_fast_reg(const Insn *in) {
                 case 7: fdiv_d(V_S0, V_S1, V_S0); break;
             }
         }
-        emit_fpsr_restore_if_changed(S1, S2);
+        finish_x87_scalar_arith(&sl, false);
+        commit_exact_status();
         emit_store_cached_d(V_S0, dst_phys);
         if (esc == 6)
             emit_pop_st0(S0);
@@ -1935,8 +2114,19 @@ static bool try_fast_reg(const Insn *in) {
 
 void emit_x87(const Insn *in) {
     sse_mmx_cache_reset();
+    if (!in->rm_reg && mem_kind(in->sub, (in->opc >> 3) & 7) == NONE) {
+        emit_stop(in->rip, "x87: reserved memory form");
+        return;
+    }
+    if (tr_is_fp_trap()) {
+        if (in->sub == 8)
+            call_monitor(in);
+        else
+            svc(SVC_NM);
+        return;
+    }
     if (in->rm_reg) {
-        if (try_fast_reg(in))
+        if ((tr_x87_resident || x87_nonres_fast()) && try_fast_reg(in))
             return;
         call_monitor(in);
         if (in->sub == 7 && in->opc == 0xE0)
@@ -1944,9 +2134,16 @@ void emit_x87(const Insn *in) {
         return;
     }
     int reg = (in->opc >> 3) & 7, kind = mem_kind(in->sub, reg);
-    if (kind == NONE) {
-        emit_stop(in->rip, "x87: reserved memory form");
-        return;
+    // A pending #MF on a waiting instruction takes precedence over
+    // #PF on its operand. The monitor checks #NM first and delivers
+    // the exception without looking at S0/AD. Exclude control loads.
+    if (kind >= LOAD16 && kind <= LOAD80 && !(in->sub == 1 && reg == 5)) {
+        if (!tr_x87_resident)
+            ldst(1, 4, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
+        u32 *no_pending = tr_cc;
+        tbz(0, tr_x87_resident ? 8 : S1, 23, 0);
+        call_monitor(in);
+        *no_pending |= ((u32)(tr_cc - no_pending) & 0x3fffu) << 5;
     }
     // Resident 32-bit fast paths skip upfront V_MEM/addr_reg so addr_prepare([ebp/esp+disp], SXTW, tr_ad_page) applies directly;
     // slow tails still emit V_MEM first for exact #NM > #PF ordering.
@@ -2050,15 +2247,15 @@ void emit_x87(const Insn *in) {
         default:
             break;
     }
-    if ((in->sub == 1 || in->sub == 5) && reg == 0) {
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 1 || in->sub == 5) && reg == 0) {
         load_fast_fp(in, in->sub == 1);
         return;
     }
-    if (in->sub == 3 && reg == 5) { // fld m80
+    if ((tr_x87_resident || x87_nonres_fast()) && in->sub == 3 && reg == 5) { // fld m80
         load_m80_fast(in);
         return;
     }
-    if (in->sub == 3 && reg == 7) { // fstp m80
+    if ((tr_x87_resident || x87_nonres_fast()) && in->sub == 3 && reg == 7) { // fstp m80
         store_m80_fast(in, a, hi);
         return;
     }
@@ -2086,11 +2283,11 @@ void emit_x87(const Insn *in) {
         patch_b(done);
         return;
     }
-    if ((in->sub == 3 || in->sub == 7) && reg == 0) { // fild m32 / m16
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 3 || in->sub == 7) && reg == 0) { // fild m32 / m16
         fild_int32_fast(in, in->sub == 7);
         return;
     }
-    if ((in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) { // fisttp / fist / fistp m32 / m16
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 3 || in->sub == 7) && (reg == 1 || reg == 2 || reg == 3)) { // fisttp / fist / fistp m32 / m16
         fist_int_fast(in, a, in->sub == 7, reg != 2, reg == 1);
         return;
     }
@@ -2098,15 +2295,16 @@ void emit_x87(const Insn *in) {
         fild_m64_fast(in);
         return;
     }
-    if ((in->sub == 7 && reg == 7) || (in->sub == 5 && reg == 1)) { // fistp / fisttp m64
+    if ((in->sub == 5 && reg == 1) || (in->sub == 7 && reg == 7)) { // fisttp / fistp m64
         fistp_m64_fast(in, a, in->sub == 5);
         return;
     }
-    if ((in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // fst / fstp m64 / m32
+    if ((tr_x87_resident || x87_nonres_fast()) && (in->sub == 5 || in->sub == 1) && (reg == 2 || reg == 3)) { // fst / fstp m64 / m32
         store_fast_fp(in, a, in->sub == 1, reg == 3);
         return;
     }
-    if (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6) { // DC m64, D8 m32, DA int32, DE int16
+    if ((in->sub == 4 && reg != 2 && reg != 3) ||
+        (x87_nonres_fast() && (in->sub == 4 || in->sub == 0 || in->sub == 2 || in->sub == 6))) {
         int km = in->sub == 4 ? 0 : in->sub == 0 ? 1 : in->sub == 2 ? 2 : 3;
         arith_mem_fast(in, reg, km);
         return;
@@ -2128,8 +2326,8 @@ void emit_x87(const Insn *in) {
             ldst(0, 8, S0, a);
             break;
         case STORE80:
-            ldst(0, 8, S0, a);
             ldst(0, 2, S1, hi);
+            ldst(0, 8, S0, a);
             break;
         default:
             break;
@@ -2663,7 +2861,9 @@ static bool build_x87_fold_plan_at_top(const Insn *list, int idx, int end, u8 sp
 
 static inline bool build_x87_fold_plan(const Insn *list, int idx, int count, const bool *is_target,
                                          int max_lookahead, X87FoldPlan *plan) {
-    return build_x87_fold_plan_ex(list, idx, count, is_target, 2, false, max_lookahead, plan);
+    // The guard is hoisted to the start of the span. FLDCW changes
+    // precision, rounding and exception masks, so end the span there.
+    return build_x87_fold_plan_ex(list, idx, count, is_target, 2, true, max_lookahead, plan);
 }
 
 static inline int xf_d(const X87FoldState *xf, int i) {
@@ -3140,7 +3340,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
     add_reg(0, 1, 0, S2, S1, S2, 0);
     add_tbz(&sl, 0, S2, 31);
     if (is_chop) {
-        emit_f64_trunc_int(); // X_S4 = truncated int (0 FP insns, 0 FPSR touch)
+        emit_f64_trunc_int(false); // X_S4 = truncated int (0 FP insns, 0 FPSR touch)
     } else {
         emit_fcw_round_dispatch_reg(is64 ? 1 : 0, d0); // X_S4 / W_S4
     }
@@ -3178,6 +3378,7 @@ static void emit_x87_folded_insn(const Insn *in, X87FoldState *xf, bool preserve
 }
 
 static void emit_x87_fold_guard(const X87FoldPlan *plan, SlowList *sl) {
+    emit_x87_guard_mxcsr(sl);
     // Check {FSW.ES==0, tags&mask==req_one, top==spec_top} in 1 cbz/cbnz (±1 MB range, 0 NZCV touch).
     u32 care_w8 = (1u << 23) | 7u | ((u32)(plan->req_one | plan->req_zero) << 8);
     u32 expect_w8 = (u32)plan->spec_top | ((u32)plan->req_one << 8);
@@ -3422,7 +3623,7 @@ int emit_x87_try_fold_ex(const Insn *list, int idx, int count, const bool *is_ta
                          int max_lookahead, X87FoldColdBail *cold_bail) {
     if (cold_bail)
         memset(cold_bail, 0, sizeof(*cold_bail));
-    if (!tr_x87_resident || tr_single_step || idx >= count || list[idx].op != OP_X87)
+    if (!tr_x87_resident || tr_single_step || tr_is_fp_trap() || idx >= count || list[idx].op != OP_X87)
         return 0;
     {
         static int inited = 0;
@@ -4033,7 +4234,7 @@ u32 *t2_x87_emit_preheader_guards(const T2X87Plan *plan) {
 
     if (plan->legacy_res) {
         add_tbz(&sl, 0, 9, 8);  // !CR0.(TS|EM)
-        add_tbz(&sl, 0, 9, 9);  // (fcw & 0x0E3F) == 0x023F
+        add_tbz(&sl, 0, 9, 9);  // (fcw & 0x0F3F) == 0x023F
         add_tbz(&sl, 1, 8, 23); // FSW.ES == 0
     } else {
         ldst(1, 8, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, cr0)});
@@ -4043,18 +4244,14 @@ u32 *t2_x87_emit_preheader_guards(const T2X87Plan *plan) {
         ldst(1, 4, S3, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fp_top)});
         add_tbz(&sl, 1, S3, 23);
         ldst(1, 2, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, fcw)});
-        movimm(S5, 0x0E3F);
+        movimm(S5, 0x0F3F);
         logic_reg(0, 0, 0, S1, S1, S5);
         movimm(S5, 0x023F);
         logic_reg(0, 2, 0, S1, S1, S5);
         add_cbz(&sl, 1, 0, S1);
     }
 
-    // Verify MXCSR has RNE rounding and no FTZ/DAZ ((mxcsr & 0xE040) == 0).
-    ldst(1, 4, S1, (Addr){.base = CTX, .imm = offsetof(EngineCtx, mxcsr)});
-    movimm(S5, 0xE040);
-    logic_reg(0, 0, 0, S1, S1, S5);
-    add_cbz(&sl, 1, 0, S1);
+    emit_x87_guard_mxcsr(&sl);
 
     // Check rotated fp_tags: ((rot_right(fp_tags, entry_top) & used_mask) == live_in_mask).
     ubfx(0, S0, sr, 0, 3);
@@ -4123,7 +4320,7 @@ u32 *t2_x87_emit_preheader_guards(const T2X87Plan *plan) {
         add_cbz(&sl, 1, 0, S2);
         add_imm(0, 0, 0, S2, S1, 3);
         add_tbz(&sl, 1, S2, 11);
-        emit_f80_to_f64_rne(S4, S1, S5, &sl);
+        emit_f80_to_f64_exact(S4, S1, S5, &sl);
         u32 *got_f80 = tr_cc;
         b_rel(0);
 

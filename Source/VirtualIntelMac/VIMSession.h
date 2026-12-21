@@ -1,8 +1,31 @@
 #import <Cocoa/Cocoa.h>
-@class VIMMachine;
+#import "VIMMachine.h"
+@class VIMPerformanceMonitorController;
 @class VIMVMwareToolsController;
 NS_ASSUME_NONNULL_BEGIN
+
+/// Refresh the affected controls from storage after a failed action. This is
+/// separate from the notification that announces an accepted preference.
+FOUNDATION_EXPORT NSNotificationName const VIMSharingStateInvalidated;
+
+/// Lossless, low-latency pointer-move coalescer and discrete-event serializer
+/// for QEMU `input-send-event`. Coalesces consecutive pure `abs` moves to the
+/// latest coordinates, accumulates consecutive pure `rel` moves without loss,
+/// and flushes any pending pointer state strictly before any discrete event
+/// (`btn`, `key`, `wheel`, or mixed batch).
+@interface VIMInputCoalescer : NSObject
+@property(nonatomic) NSTimeInterval minDispatchInterval;
+@property(nonatomic, readonly) NSUInteger inFlightCount;
+@property(nonatomic, readonly) BOOL hasPendingPointerMove;
+@property(nonatomic, copy, nullable) void (^dispatchHandler)(NSArray<NSDictionary *> *events, void (^done)(void));
+@property(nonatomic, copy, nullable) NSTimeInterval (^clockProvider)(void);
+- (void)enqueueEvents:(NSArray<NSDictionary *> *)events;
+- (void)flushNow;
+- (void)reset;
+@end
+
 @interface VIMSession : NSWindowController <NSMenuItemValidation>
+@property(nonatomic, readonly) NSString *machineIdentifier;
 @property(nonatomic, readonly) BOOL retinaEnabled;
 @property(nonatomic, readonly) NSString *displayMode;
 @property(nonatomic, readonly) BOOL supportsRetinaDisplay;
@@ -15,15 +38,20 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL supportsSeaBIOSBootMenu;
 @property(nonatomic, readonly) BOOL supportsFirmwareBootMenu;
 @property(nonatomic, readonly) NSString *displayScalingFilter;
+@property(nonatomic, readonly, getter=isPaused) BOOL paused;
 + (void)displayScalingPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)displayRefreshPreferencesChangedForMachine:(VIMMachine *)machine;
-+ (void)dynamicResolutionPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)windowsDisplayPreferencesChangedForMachine:(VIMMachine *)machine;
-+ (void)vmwareToolsPreferencesChangedForMachine:(VIMMachine *)machine;
+/// Persist one preference or folder edit, then apply only its live effect.
++ (BOOL)saveSharingEdit:(VIMSettingsEdit)edit forMachine:(VIMMachine *)machine error:(NSError **)error;
++ (NSControlStateValue)readOnlyStateForFolder:(NSDictionary *)folder liveFolders:(nullable NSArray *)folders;
 + (nullable VIMVMwareToolsController *)runningVMwareToolsForMachine:(VIMMachine *)machine;
 + (void)inputPreferencesChangedForMachine:(VIMMachine *)machine;
 /// Opens/focuses the window without starting an emulator or acquiring the disk.
 + (void)showMachineWindow:(VIMMachine *)machine;
+/// Opens/focuses the live Performance Monitor panel for machine (even before starting the VM).
++ (VIMPerformanceMonitorController *)showPerformanceMonitorForMachine:(VIMMachine *)machine
+                                                     relativeToWindow:(nullable NSWindow *)parentWindow;
 /// Read-only toolbar layout inspection, without booting or opening menus.
 + (NSDictionary *)inspectToolbarForMachine:(VIMMachine *)machine;
 /// YES accepts the request; Apple silicon first verifies Rosetta asynchronously.
@@ -57,24 +85,32 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)repairMachine:(VIMMachine *)machine error:(NSError **)error;
 + (BOOL)hasRunningMachines;
 + (BOOL)isRunningMachine:(VIMMachine *)machine;
++ (BOOL)isPausedMachine:(VIMMachine *)machine;
++ (void)togglePauseForMachine:(VIMMachine *)machine;
 + (NSDictionary *)networkDetailsForMachine:(VIMMachine *)machine;
 + (void)changeNetworkMode:(NSString *)mode connected:(BOOL)connected machine:(VIMMachine *)machine window:(NSWindow *)window completion:(void (^)(NSError *_Nullable))completion;
 + (void)setNetworkConnected:(BOOL)connected machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)enableGuestRemoteLogin:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
-+ (void)clipboardPreferencesChangedForMachine:(VIMMachine *)machine;
 + (void)openGuestPreferences:(NSString *)pane machine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (void)openHostConnection:(NSURL *)URL inMachine:(VIMMachine *)machine completion:(void (^)(NSError *_Nullable))completion;
 + (NSString *)statusForMachine:(VIMMachine *)machine;
 + (void)stopAll;
 + (NSArray<NSString *> *)runningMachineNames;
++ (NSArray<NSString *> *)windowsUSBArgumentsForGuest:(nullable NSString *)guest;
++ (BOOL)windowsGuestUsesUSB2Storage:(nullable NSString *)guest;
++ (BOOL)windowsGuestUsesUSB2Only:(nullable NSString *)guest;
 + (void)requestShutdownAll;
 - (IBAction)configureMachine:(id)sender;
 - (IBAction)startAgain:(id)sender;
 - (IBAction)shutdown:(id)sender;
 - (IBAction)forceStop:(id)sender;
+- (IBAction)togglePause:(nullable id)sender;
+- (IBAction)pauseMachine:(nullable id)sender;
+- (IBAction)resumeMachine:(nullable id)sender;
+- (void)syncWindowsRefreshRate;
 - (IBAction)showInstallationGuide:(id)sender;
 - (IBAction)showSessionDetails:(id)sender;
-- (IBAction)showPerformanceMonitor:(id)sender;
+- (IBAction)showPerformanceMonitor:(nullable id)sender;
 - (IBAction)finishGraphicsSetup:(id)sender;
 - (IBAction)checkGraphicsSetup:(id)sender;
 - (IBAction)showGuestDiagnostics:(id)sender;

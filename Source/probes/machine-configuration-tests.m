@@ -2,9 +2,11 @@
 #import "VIMMachine.h"
 #import "VIMCPUBackend.h"
 #import "VIMGuestFamilies.h"
+#import "VIMWindowsTools.h"
 #import "VIMInstallerAssembly.h"
 #import "VIMNetworkDefaults.h"
 #import "VIMAutomaticSetup.h"
+#import "windows-sharing-fixture.h"
 #include <sys/file.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -19,6 +21,10 @@ static NSURL *Fixture(NSURL *root,NSString *name) {
       @"Disk":@"Disks/System.qcow2",@"NVRAM":@"Firmware/NVRAM.fd",@"Firmware":@"Firmware/CODE.fd",@"BootMedia":@"Firmware/EFI.img",@"FirmwareSource":@"application"}
         writeToURL:[URL URLByAppendingPathComponent:@"Machine.plist"] atomically:YES];return URL;
 }
+#import "machine-validation-tests.h"
+#import "machine-lifecycle-tests.h"
+#import "machine-collection-tests.h"
+
 static void CheckModernSetupProfiles(NSURL *root) {
     for(NSString *guest in @[@"mojave",@"catalina",@"bigsur"]){
         NSCAssert([VIMAutomaticSetup supportsGuest:guest],@"Modern creation controls are supported");
@@ -283,6 +289,101 @@ static void CheckBatteryPassthrough(NSURL *root) {
     NSCAssert(![mojave.configuration[@"PassPowerStatus"] boolValue],@"Mojave configuration stays without PassPowerStatus");
     puts("PASS: PassPowerStatus persistence, live staging, and macOS rejection");
 }
+static void CheckWindowsTools(void) {
+    NSString *x86=VIMWindowsKernelMode(@"EIP=0123 SMM=0\r\nCR0=80010033 CR4=000406e8\r\nEFER=0000000000000800\r\n");
+    NSString *wow=VIMWindowsKernelMode(@"CPL=3 SMM=0\nCS =0023 CS32\nCR0=80050033 CR4=000006f8\nEFER=0000000000000d01");
+    NSCAssert([x86 isEqual:@"x86"]&&[wow isEqual:@"x64"],@"PAE x86 and WOW64 kernel bitness");
+    NSCAssert(!VIMWindowsKernelMode(@"SMM=0\nCR0=00000011\nEFER=0"),@"Firmware has no paging");
+    NSCAssert(!VIMWindowsKernelMode(@"SMM=1\nCR0=80010033\nEFER=0800"),@"Ignore SMM");
+    NSString *page32=@"00000000ffdf0264: 0x00000001 0x00000001 0x0000000a 0x00000000";
+    NSString *page64=@"fffff78000000264: 0x00000001 0x00090001 0x0000000a 0x00000000";
+    NSCAssert([VIMWindowsSharedArchitecture(x86,page32) isEqual:x86],@"Windows 10 x86 kernel");
+    NSCAssert([VIMWindowsSharedArchitecture(wow,page64) isEqual:wow],@"Windows 10 x64 kernel");
+    NSCAssert(!VIMWindowsSharedArchitecture(x86,@"7ffe0264: 1 90001 a 0"),@"Reject conflicting native architecture");
+    NSCAssert(!VIMWindowsSharedArchitecture(x86,@"Cannot access memory"),@"Unmapped page");
+    NSCAssert([VIMWindowsSharedArchitecture(wow,@"7ffe0264: 1 1 6 1") isEqual:wow],@"Win7 shared user alias");
+    NSCAssert(!VIMKnownWindowsArchitecture(@"win7",@{@"WindowsFirmware":@"bios"}),@"BIOS alone is ambiguous");
+    for(NSString *g in @[@"win7",@"win8",@"win10"]) {
+        NSDictionary *x=VIMVMwareToolsSpecForGuest(g,@"x86"),*y=VIMVMwareToolsSpecForGuest(g,@"x64");
+        NSCAssert([x[@"url"] hasSuffix:@"-i386.exe"]&&[x[@"installerSHA256"] length]==64,@"Pinned x86 package");
+        NSCAssert(!x[@"indexURL"]&&!x[@"prefix"]&&![x[@"filename"] hasPrefix:y[@"prefix"]],@"Separate cache keys");
+    }
+    NSCAssert([VIMVMwareToolsSpecForGuest(@"winxp",x86)[@"filename"] containsString:@"PreVista"],@"XP keeps its ISO");
+    puts("PASS Windows native architecture, WOW64, unavailable registers, BIOS, VMware Tools media");
+}
+
+static void CheckWindowsFirmware(NSURL *root) {
+    NSString *standard=VIMEmulatedCPUModel(@"win10",YES);
+    for (NSString *feature in @[@"+xsave",@"+avx",@"+avx2"])
+        NSCAssert([[standard componentsSeparatedByString:@","] containsObject:feature],@"Windows CPU missing %@",feature);
+    NSCAssert([VIMWindowsFirmwareMode(@{},@"win7") isEqual:@"bios"],@"Legacy Win7 firmware");
+    NSCAssert([VIMWindowsFirmwareMode(@{},@"win10") isEqual:@"uefi64"],@"Legacy Win10 firmware");
+    NSURL *pkg=Fixture(root,@"Firmware");
+    NSURL *plist=[pkg URLByAppendingPathComponent:@"Machine.plist"];
+    NSURL *disk=[pkg URLByAppendingPathComponent:@"Disks/System.qcow2"];
+    NSData *original=[NSData dataWithContentsOfURL:disk];
+    NSMutableDictionary *cfg=[[NSDictionary dictionaryWithContentsOfURL:plist] mutableCopy];
+    cfg[@"Guest"]=@"win10"; cfg[@"FirmwareSource"]=@"ovmf";
+    NSCAssert([cfg writeToURL:plist atomically:YES],@"Create firmware fixture");
+    NSError *error=nil;
+    VIMMachine *vm=[VIMMachine loadURL:pkg error:&error];
+    for(NSString *mode in VIMWindowsFirmwareModes()) {
+        NSCAssert([vm saveSettings:@{@"WindowsFirmware":mode} error:&error],@"Save firmware: %@",error);
+        vm=[VIMMachine loadURL:vm.URL error:&error];
+        NSCAssert(vm!=nil,@"Reload firmware fixture: %@",error);
+        disk=[vm.URL URLByAppendingPathComponent:@"Disks/System.qcow2"];
+        NSCAssert([VIMWindowsFirmwareMode(vm.configuration,vm.guest) isEqual:mode],@"Persist %@",mode);
+        NSCAssert([vm.configuration[@"FirmwareSource"] isEqual:[mode isEqual:@"bios"]?@"seabios":@"ovmf"],@"Legacy source");
+        NSCAssert([original isEqual:[NSData dataWithContentsOfURL:disk]],@"Firmware edit must not touch the disk");
+    }
+    NSCAssert(![vm saveSettings:@{@"WindowsFirmware":@"invalid"} error:&error],@"Unknown firmware must fail");
+    VIMMachine *mac=[VIMMachine loadURL:Fixture(root,@"Mac-Firmware") error:nil];
+    NSCAssert(mac&&![mac saveSettings:@{@"WindowsFirmware":@"bios"} error:nil],@"Windows firmware on Mac");
+    puts("PASS: BIOS, UEFI IA32 and UEFI X64 settings, defaults, validation and unchanged disk");
+}
+// Positive control for the folder toolbar regression. The two-key edit used by
+// View > Resolution must work with either preference layout, running or stopped.
+static void CheckWindowsSharingPersistence(void) {
+    NSDictionary *changes = @{@"AutoFitEnabled":@YES, @"DynamicResolutionEnabled":@YES};
+    for (NSNumber *legacy in @[@NO, @YES]) for (NSNumber *live in @[@NO, @YES]) {
+        WindowsSharingFixture *fixture = [[WindowsSharingFixture alloc] initWithMachineClass:VIMMachine.class
+                                                                                 legacyOnly:legacy.boolValue
+                                                                                     locked:live.boolValue];
+        @try {
+            VIMMachine *machine = fixture.machine;
+            NSDictionary *before = fixture.snapshot;
+            NSMutableDictionary *expected = [before[@"Machine"] mutableCopy];
+            NSCAssert([expected isEqual:before[@"Launch"]] && ![expected[@"DynamicResolutionEnabled"] boolValue],
+                      @"Initial Windows 7 launch snapshot");
+            NSCAssert((expected[@"AutoFitEnabled"] == nil) == legacy.boolValue &&
+                      (expected[@"ClipboardSyncEnabled"] == nil) == legacy.boolValue, @"Preference layout");
+            NSError *error = nil;
+            NSCAssert([machine saveSettings:changes error:&error], @"Windows 7 accepts paired Auto-Fit edit: %@", error);
+            if (live.boolValue) {
+                NSDictionary *staged = fixture.snapshot;
+                NSCAssert([before[@"Machine"] isEqual:staged[@"Machine"]] && [before[@"Launch"] isEqual:staged[@"Launch"]],
+                          @"Live Auto-Fit edit leaves disk and launch settings untouched");
+                NSMutableDictionary *pending = [changes mutableCopy];
+                pending[@"Description"] = @"Existing edit";
+                NSCAssert([staged[@"Pending"] isEqual:@{@"Settings":pending}], @"Only the pair joins the existing edit");
+                [expected addEntriesFromDictionary:pending];
+                NSCAssert([machine.editableConfiguration isEqual:expected], @"Queued Auto-Fit visible before shutdown");
+                [fixture unlock];
+                NSCAssert([machine applyPendingChanges:&error], @"Publish after simulated shutdown: %@", error);
+            } else {
+                [expected addEntriesFromDictionary:changes];
+            }
+            NSDictionary *after = fixture.snapshot;
+            NSCAssert([after[@"Machine"] isEqual:expected] && [after[@"Launch"] isEqual:expected] &&
+                      ![after[@"Pending"] count], @"Published edit preserves both shares and unrelated settings");
+            VIMMachine *reloaded = [VIMMachine loadURL:machine.URL error:&error];
+            NSCAssert([reloaded.configuration isEqual:expected], @"Windows 7 reload retains both Auto-Fit keys: %@", error);
+        } @finally {
+            [fixture tearDown];
+        }
+    }
+    puts("PASS: Windows 7 paired Auto-Fit control, legacy and paired preferences, live and stopped");
+}
 int main(int argc,const char **argv) {@autoreleasepool {
     id previousKeep=[NSUserDefaults.standardUserDefaults objectForKey:@"VIMKeepInstallers"];
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"VIMKeepInstallers"];
@@ -297,10 +398,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
         else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"VIMKeepInstallers"];
         return 0;
     }
+    TestMachineValidation();
+    TestMachineLifecycle(root);
+    TestMachineCollections(root);
     CheckUpdateRepairs(root);
     CheckModernSetupProfiles(root);
     CheckNativeBigSurDisplay(root);
     CheckBatteryPassthrough(root);
+    CheckWindowsTools();
+    CheckWindowsFirmware(root);
+    CheckWindowsSharingPersistence();
     NSURL *original=Fixture(root,@"Mojave");NSError *error=nil;VIMMachine *machine=[VIMMachine loadURL:original error:&error];NSCAssert(machine,@"Fixture loads: %@",error);
     NSString *defaultMAC=VIMNetworkMACAddress(machine.configuration);
     NSCAssert(VIMNetworkMACAddressIsValid(defaultMAC),@"UUID default MAC is valid");
@@ -320,12 +427,16 @@ int main(int argc,const char **argv) {@autoreleasepool {
     NSCAssert([machine applyPendingChanges:&error],@"Stopped changes publish: %@",error);
     NSCAssert([machine.name isEqual:@"Work Mac"]&&[machine.URL.lastPathComponent isEqual:@"Work Mac.vintelmac"],@"Name is the package filename");
     NSCAssert(!machine.configuration[@"Name"]&&[machine.configuration[@"CPUCount"] isEqual:@8]&&!machine.pendingName,@"No duplicated name; changes persisted");
+    NSCAssert(!machine.configuration[@"SSHPort"] && !machine.configuration[@"FileSharingPort"] &&
+              !machine.configuration[@"SSHEnabled"] && !machine.configuration[@"FileSharingEnabled"],
+              @"Ordinary publication leaves legacy network defaults absent");
+    NSCAssert([machine prepareConfigurationForLaunch:&error], @"Explicit prelaunch migration: %@", error);
     NSCAssert([machine.configuration[@"SSHEnabled"] boolValue]&&[machine.configuration[@"FileSharingEnabled"] boolValue]&&
         machine.configuration[@"SSHPort"]&&machine.configuration[@"FileSharingPort"],@"Stopped legacy packages gain persistent local forwarding before launch");
     NSDictionary *networkSnapshot=machine.configuration;
-    NSCAssert([machine applyPendingChanges:&error]&&[machine.configuration isEqual:networkSnapshot],@"Assigned ports remain stable on later starts");
+    NSCAssert([machine prepareConfigurationForLaunch:&error]&&[machine.configuration isEqual:networkSnapshot],@"Assigned ports remain stable on later starts");
     NSCAssert(([machine saveSettings:@{@"SSHEnabled":@NO,@"FileSharingEnabled":@NO} error:&error]),@"Users may opt out");
-    NSCAssert([machine applyPendingChanges:&error]&&![machine.configuration[@"SSHEnabled"] boolValue]&&![machine.configuration[@"FileSharingEnabled"] boolValue],@"Later boots preserve explicit opt-outs");
+    NSCAssert([machine prepareConfigurationForLaunch:&error]&&![machine.configuration[@"SSHEnabled"] boolValue]&&![machine.configuration[@"FileSharingEnabled"] boolValue],@"Later boots preserve explicit opt-outs");
     NSCAssert([machine.configuration[@"Description"] isEqual:@"Personal Mac"]&&[VIMMachine loadURL:machine.URL error:nil],@"Fresh reader accepts nameless configuration");
     NSCAssert([[NSString stringWithContentsOfURL:[machine.URL URLByAppendingPathComponent:@"Disks/System.qcow2"] encoding:NSUTF8StringEncoding error:nil] isEqual:@"fixture"],@"Disk contents untouched");
     VIMMachine *legacy=[VIMMachine loadURL:Fixture(root,@"Mojave") error:nil];NSCAssert([legacy applyPendingChanges:&error]&&[legacy.URL.lastPathComponent isEqual:@"Mojave.vintelmac"]&&!legacy.configuration[@"Name"],@"Legacy migration");
@@ -415,7 +526,7 @@ int main(int argc,const char **argv) {@autoreleasepool {
     memcpy(&xpStartLBA,mb+454,4);
     memcpy(&xpSectors,mb+458,4);
     NSCAssert(mb[510]==0x55&&mb[511]==0xAA&&OSSwapLittleToHostInt32(xpSig)!=0,@"XP MBR signature present");
-    NSCAssert(mb[446]==0x80&&mb[450]==0x07&&mb[447]==32&&mb[448]==33&&mb[449]==0,@"Active 0x07 NTFS partition at LBA 2048");
+    NSCAssert(mb[446]==0x00&&mb[450]==0x07&&mb[447]==32&&mb[448]==33&&mb[449]==0,@"Inactive 0x07 NTFS partition at LBA 2048 so BOOTFIX.BIN skips CD prompt");
     NSCAssert(OSSwapLittleToHostInt32(xpStartLBA)==2048u&&OSSwapLittleToHostInt32(xpSectors)==32u*2097152u-2048u,@"XP MBR exact LBA 2048 start and sector count");
     NSCAssert(((uint64_t)OSSwapLittleToHostInt32(xpStartLBA)*512ULL)%4096ULL==0&&((uint64_t)OSSwapLittleToHostInt32(xpStartLBA)*512ULL)%65536ULL==0,@"4K and 64K aligned");
     NSURL *qemuImg=[NSURL fileURLWithPath:@"/Applications/Virtual Intel Mac.app/Contents/Resources/Runtime/bin/qemu-img"];
@@ -424,9 +535,10 @@ int main(int argc,const char **argv) {@autoreleasepool {
         VIMMachine *xpVM=[VIMMachine createWindowsGuest:@"winxp" name:@"XP-Aligned-Test" diskGiB:32 cores:6 memoryMiB:0 diskBus:nil installerISO:nil library:root qemuImage:qemuImg error:&xpErr];
         NSCAssert(xpVM&&!xpErr,@"Aligned XP VM created: %@",xpErr);
         NSCAssert([xpVM.configuration[@"CPUCount"] isEqual:@6]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@3072]&&[xpVM.configuration[@"DiskBus"] isEqual:@"ide"],@"XP defaults 6 cores + 3072 MiB + ide");
-        NSCAssert([xpVM saveSettings:@{@"MemoryMiB":@16384} error:&xpErr]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@16384],@"XP accepts up to 16384 MiB: %@",xpErr);
-        NSUInteger expectedMax=MIN((NSUInteger)16384,(NSUInteger)(NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL)));
-        NSCAssert(VIMMaximumMemoryMiB(@{@"Guest":@"winxp"},YES)==expectedMax,@"XP max memory tracks 16384 MiB cap");
+        NSUInteger hostMiB=(NSUInteger)(NSProcessInfo.processInfo.physicalMemory/(1024ULL*1024ULL));
+        NSUInteger expectedMax=MIN((NSUInteger)(30*1024),hostMiB);
+        NSCAssert(VIMMaximumMemoryMiB(@{@"Guest":@"winxp"},YES)==expectedMax,@"XP memory is limited by host RAM and the 30 GiB cap");
+        NSCAssert([xpVM saveSettings:@{@"MemoryMiB":@(expectedMax)} error:&xpErr]&&[xpVM.configuration[@"MemoryMiB"] isEqual:@(expectedMax)],@"XP accepts its maximum memory: %@",xpErr);
         NSString *xpCPU=VIMEmulatedCPUModel(@"winxp",YES);
         NSCAssert([xpCPU containsString:@"Westmere"]&&[xpCPU containsString:@"level=0xd"]&&[xpCPU containsString:@"12th Gen Intel(R) Core(TM) i9-12900K"]&&[xpCPU containsString:@"+avx-vnni"]&&[xpCPU containsString:@"-x2apic"]&&[xpCPU containsString:@"hv_relaxed"]&&[xpCPU containsString:@"hv_tlbflush"]&&![xpCPU containsString:@"hv_synic"],@"XP CPU matches dual-boot i9-12900K allowlist: %@",xpCPU);
         NSCAssert([VIMEmulatedCPUModel(@"win7",YES) containsString:@"+avx-vnni"]&&[VIMEmulatedCPUModel(@"win11",YES) containsString:@"+avx-vnni"],@"Win7/Win11 include +avx-vnni");
@@ -439,7 +551,37 @@ int main(int argc,const char **argv) {@autoreleasepool {
         NSData *lba0=[rfh readDataOfLength:512];[rfh closeFile];
         const uint8_t *rb=lba0.bytes;
         uint32_t rStart=0,rLen=0;memcpy(&rStart,rb+454,4);memcpy(&rLen,rb+458,4);
-        NSCAssert(lba0.length==512&&rb[446]==0x80&&rb[450]==0x07&&rb[510]==0x55&&rb[511]==0xAA&&OSSwapLittleToHostInt32(rStart)==2048u&&OSSwapLittleToHostInt32(rLen)==32u*2097152u-2048u,@"qcow2 virtual LBA 0 holds aligned MBR");
+        NSCAssert(lba0.length==512&&rb[446]==0x00&&rb[450]==0x07&&rb[510]==0x55&&rb[511]==0xAA&&OSSwapLittleToHostInt32(rStart)==2048u&&OSSwapLittleToHostInt32(rLen)==32u*2097152u-2048u,@"qcow2 virtual LBA 0 holds aligned inactive MBR");
+        NSURL *missingISO=[root URLByAppendingPathComponent:@"missing-xp.iso"];
+        NSError *uefiErr=nil,*biosErr=nil;
+        NSCAssert(![VIMMachine createWindowsGuest:@"winxp" name:@"XP-UEFI-Reject" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:missingISO firmwareMode:@"uefi64" imageIndex:1 library:root qemuImage:qemuImg error:&uefiErr]&&[uefiErr.localizedDescription containsString:@"firmware"],@"XP direct deploy rejects UEFI: %@",uefiErr);
+        NSCAssert(![VIMMachine createWindowsGuest:@"winxp" name:@"XP-BIOS-Allow" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:missingISO firmwareMode:@"bios" imageIndex:1 library:root qemuImage:qemuImg error:&biosErr]&&[biosErr.localizedDescription containsString:@"ISO"],@"XP direct deploy accepts BIOS firmware gate: %@",biosErr);
+    }
+    // Verify VIMMOUNTISO 1 preserves OpticalMedia on direct deploy (NT5 mounted-ISO mode)
+    // while standard WIM direct deploy (without VIMMOUNTISO 1) leaves OpticalMedia unset.
+    {
+        NSURL *mockBin=[root URLByAppendingPathComponent:@"mock-bin"];
+        [fm createDirectoryAtURL:mockBin withIntermediateDirectories:YES attributes:nil error:nil];
+        NSURL *mockQemu=[mockBin URLByAppendingPathComponent:@"qemu-img"];
+        NSURL *mockDeploy=[mockBin URLByAppendingPathComponent:@"vim-deploy"];
+        NSURL *mockISO=[root URLByAppendingPathComponent:@"mock-xp.iso"];
+        [@"iso" writeToURL:mockISO atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"#!/bin/sh\nexit 0\n" writeToURL:mockQemu atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(mockQemu.fileSystemRepresentation,0755);
+        NSString *nt5Stub=@"#!/bin/sh\necho 'VIMARCH x86'\necho 'VIMMOUNTISO 1'\necho 'VIMDETAIL Mounted ISO mode'\ntouch \"$5\"\n";
+        [nt5Stub writeToURL:mockDeploy atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(mockDeploy.fileSystemRepresentation,0755);
+        NSError *mErr=nil;
+        VIMMachine *xpMounted=[VIMMachine createWindowsGuest:@"winxp" name:@"XP-MountISO-Test" diskGiB:32 cores:4 memoryMiB:2048 diskBus:@"ide" installerISO:mockISO firmwareMode:@"bios" imageIndex:1 library:root qemuImage:mockQemu error:&mErr];
+        NSCAssert(xpMounted&&!mErr,@"NT5 mounted-ISO direct deploy succeeds: %@",mErr);
+        NSCAssert([xpMounted.configuration[@"OpticalMedia"] isEqual:mockISO.URLByResolvingSymlinksInPath.path],@"NT5 mounted-ISO direct deploy retains OpticalMedia: %@",xpMounted.configuration[@"OpticalMedia"]);
+        NSCAssert([xpMounted.configuration[@"WindowsImageArchitecture"] isEqual:@"x86"],@"NT5 direct deploy records x86 arch");
+        NSString *nt10Stub=@"#!/bin/sh\necho 'VIMARCH x64'\ntouch \"$5\"\n";
+        [nt10Stub writeToURL:mockDeploy atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod(mockDeploy.fileSystemRepresentation,0755);
+        VIMMachine *w10VM=[VIMMachine createWindowsGuest:@"win10" name:@"Win10-NoMount-Test" diskGiB:64 cores:4 memoryMiB:4096 diskBus:nil installerISO:mockISO firmwareMode:@"uefi64" imageIndex:1 library:root qemuImage:mockQemu error:&mErr];
+        NSCAssert(w10VM&&!mErr,@"NT10 direct deploy succeeds: %@",mErr);
+        NSCAssert(w10VM.configuration[@"OpticalMedia"]==nil,@"NT10 direct deploy leaves OpticalMedia unset: %@",w10VM.configuration[@"OpticalMedia"]);
     }
     [fm removeItemAtURL:root error:nil];puts("PASS: live staging, safe deferred rename, filename-only identity, legacy/collision migration, installer matching, XP LBA 2048 aligned MBR");
 }return 0;}
